@@ -1,8 +1,8 @@
 // ============================================================================
 // SDDMM Ascend host dispatch for native CSR and COO kernels.
 // ============================================================================
-// FP32/FP64 CSR add/sub/mul/div/copy/dot share sddmm_csr.cc. COO and FP16
-// retain their existing kernel and torch NPU fallback paths.
+// FP32/FP64 CSR add/sub/mul/div/copy/dot share sddmm_csr.cc. CSR FP16 is
+// unsupported; COO retains its existing kernel and torch NPU fallback paths.
 // ============================================================================
 
 #include <dgl/array.h>
@@ -379,23 +379,6 @@ void SDDMMCooNPUFallback(const std::string& op, const BcastOff& bcast,
     ASCEND_CALL(aclrtFree(tilingDev));
   }
 }
-template <typename IdType, typename DType>
-
-void SDDMMCsrNPUFallback(const std::string& op, const BcastOff& bcast,
-                         const CSRMatrix& csr, NDArray lhs, NDArray rhs,
-                         NDArray out, int lhs_target, int rhs_target) {
-  // Convert CSR to COO (data_as_order=true preserves edge order)
-  COOMatrix coo = CSRToCOO(csr, true);
-  DGLContext npu_ctx = out->ctx;
-  if (coo.row->ctx.device_type != kDGLAscend) {
-    coo.row = coo.row.CopyTo(npu_ctx);
-  }
-  if (coo.col->ctx.device_type != kDGLAscend) {
-    coo.col = coo.col.CopyTo(npu_ctx);
-  }
-  SDDMMCooNPUFallback<IdType, DType>(op, bcast, coo, lhs, rhs, out,
-                                      lhs_target, rhs_target);
-}
 
 // ============================================================================
 // SDDMMCooAscend — core implementation for COO format
@@ -519,60 +502,6 @@ static COOMatrix CastCOOToInt32(const COOMatrix& coo) {
                    coo.row_sorted, coo.col_sorted);
 }
 
-// Helper: cast int64 CSR index arrays to int32
-static CSRMatrix CastCSRToInt32(const CSRMatrix& csr) {
-  DGLDataType int32_type{kDGLInt, 32, 1};
-  DGLContext cpu_ctx{kDGLCPU, 0};
-
-  NDArray indptr_cpu = (csr.indptr->ctx.device_type == kDGLCPU)
-                           ? csr.indptr
-                           : csr.indptr.CopyTo(cpu_ctx);
-  NDArray indices_cpu = (csr.indices->ctx.device_type == kDGLCPU)
-                            ? csr.indices
-                            : csr.indices.CopyTo(cpu_ctx);
-
-  int64_t nnz = csr.indices->shape[0];
-  int64_t nrows = csr.num_rows;
-  NDArray indptr32_cpu = NDArray::Empty({nrows + 1}, int32_type, cpu_ctx);
-  NDArray indices32_cpu = NDArray::Empty({nnz}, int32_type, cpu_ctx);
-
-  const int64_t* indptr_src = static_cast<const int64_t*>(indptr_cpu->data);
-  const int64_t* indices_src = static_cast<const int64_t*>(indices_cpu->data);
-  int32_t* indptr_dst = static_cast<int32_t*>(indptr32_cpu->data);
-  int32_t* indices_dst = static_cast<int32_t*>(indices32_cpu->data);
-  for (int64_t i = 0; i <= nrows; ++i) {
-    CHECK_LE(indptr_src[i], 0x7FFFFFFFL) << "int32 overflow in CSR indptr";
-    indptr_dst[i] = static_cast<int32_t>(indptr_src[i]);
-  }
-  for (int64_t i = 0; i < nnz; ++i) {
-    CHECK_LE(indices_src[i], 0x7FFFFFFFL) << "int32 overflow in CSR indices";
-    indices_dst[i] = static_cast<int32_t>(indices_src[i]);
-  }
-
-  NDArray indptr32 = indptr32_cpu.CopyTo(csr.indptr->ctx);
-  NDArray indices32 = indices32_cpu.CopyTo(csr.indices->ctx);
-
-  // data array: cast or keep null
-  NDArray data32;
-  if (!IsNullArray(csr.data)) {
-    NDArray data_cpu = (csr.data->ctx.device_type == kDGLCPU)
-                           ? csr.data
-                           : csr.data.CopyTo(cpu_ctx);
-    NDArray data32_cpu = NDArray::Empty({nnz}, int32_type, cpu_ctx);
-    const int64_t* data_src = static_cast<const int64_t*>(data_cpu->data);
-    int32_t* data_dst = static_cast<int32_t*>(data32_cpu->data);
-    for (int64_t i = 0; i < nnz; ++i) {
-      CHECK_LE(data_src[i], 0x7FFFFFFFL) << "int32 overflow in CSR data";
-      data_dst[i] = static_cast<int32_t>(data_src[i]);
-    }
-    data32 = data32_cpu.CopyTo(csr.data->ctx);
-  } else {
-    data32 = csr.data;
-  }
-
-  return CSRMatrix(nrows, csr.num_cols, indptr32, indices32, data32, csr.sorted);
-}
-
 // ============================================================================
 // Template specializations — SDDMMCoo<kDGLAscend, ...>
 // ============================================================================
@@ -641,23 +570,6 @@ void SDDMMCoo<kDGLAscend, int64_t, double>(
 // Template specializations — SDDMMCsr<kDGLAscend, ...>
 // FP32/FP64 operations share the native CSR implementation.
 // ============================================================================
-template <typename IdType, typename DType>
-void SDDMMCsrAscend(const BcastOff& bcast, const CSRMatrix& csr,
-                    NDArray lhs, NDArray rhs, NDArray out,
-                    int lhs_target, int rhs_target) {
-  // Convert CSR to COO (data_as_order=true produces original edge order on CPU)
-  COOMatrix coo = CSRToCOO(csr, true);
-  // Copy row/col to NPU device if they are on CPU
-  DGLContext npu_ctx = out->ctx;
-  if (coo.row->ctx.device_type != kDGLAscend) {
-    coo.row = coo.row.CopyTo(npu_ctx);
-  }
-  if (coo.col->ctx.device_type != kDGLAscend) {
-    coo.col = coo.col.CopyTo(npu_ctx);
-  }
-  SDDMMCooAscend<IdType, DType>(bcast, coo, lhs, rhs, out, lhs_target, rhs_target);
-}
-
 template <>
 void SDDMMCsr<kDGLAscend, int32_t, float>(
     const std::string& op, const BcastOff& bcast, const CSRMatrix& csr,
@@ -666,51 +578,32 @@ void SDDMMCsr<kDGLAscend, int32_t, float>(
 }
 
 template <>
-void SDDMMCsr<kDGLAscend, int32_t, uint16_t>(
-    const std::string& op, const BcastOff& bcast, const CSRMatrix& csr,
-    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
-  if (op != "dot") {
-    SDDMMCsrNPUFallback<int32_t, uint16_t>(op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target);
-    return;
-  }
-  SDDMMCsrAscend<int32_t, uint16_t>(bcast, csr, lhs, rhs, out, lhs_target, rhs_target);
-}
-
-template <>
-void SDDMMCsr<kDGLAscend, int64_t, float>(
-    const std::string& op, const BcastOff& bcast, const CSRMatrix& csr,
-    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
+void SDDMMCsr<kDGLAscend, int32_t, double>(const std::string& op, const BcastOff& bcast, const CSRMatrix& csr, NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
   SDDMMCsrAscend(op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target);
 }
 
 template <>
-void SDDMMCsr<kDGLAscend, int64_t, uint16_t>(
-    const std::string& op, const BcastOff& bcast, const CSRMatrix& csr,
-    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
-  if (op != "dot") {
-    SDDMMCsrNPUFallback<int64_t, uint16_t>(op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target);
-    return;
-  }
-  CSRMatrix csr32 = CastCSRToInt32(csr);
-  SDDMMCsrAscend<int32_t, uint16_t>(bcast, csr32, lhs, rhs, out, lhs_target, rhs_target);
-}
-
-template <>
-void SDDMMCsr<kDGLAscend, int32_t, double>(
-    const std::string& op, const BcastOff& bcast, const CSRMatrix& csr,
-    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
+void SDDMMCsr<kDGLAscend, int64_t, float>(const std::string& op, const BcastOff& bcast, const CSRMatrix& csr, NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
   SDDMMCsrAscend(op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target);
 }
 
 template <>
-void SDDMMCsr<kDGLAscend, int64_t, double>(
-    const std::string& op, const BcastOff& bcast, const CSRMatrix& csr,
-    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
+void SDDMMCsr<kDGLAscend, int64_t, double>(const std::string& op, const BcastOff& bcast, const CSRMatrix& csr, NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
   SDDMMCsrAscend(op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target);
+}
+
+template <>
+void SDDMMCsr<kDGLAscend, int32_t, uint16_t>(const std::string&, const BcastOff&, const CSRMatrix&, NDArray, NDArray, NDArray, int, int) {
+  throw dmlc::Error("Ascend SDDMMCsr does not support float16 (FP16).");
+}
+
+template <>
+void SDDMMCsr<kDGLAscend, int64_t, uint16_t>(const std::string&, const BcastOff&, const CSRMatrix&, NDArray, NDArray, NDArray, int, int) {
+  throw dmlc::Error("Ascend SDDMMCsr does not support float16 (FP16).");
 }
 
 // Heterogeneous CSR dispatch only adds relation/type selection. All seven
-// operations reuse the same single-relation tiling, kernels and FP16 fallbacks.
+// operations reuse the same single-relation tiling, kernels and dtype checks.
 template <typename IdType, typename DType>
 void SDDMMCsrHeteroAscend(
     const std::string& op, const std::vector<CSRMatrix>& vec_csr,
@@ -761,64 +654,6 @@ SDDMMCSR_DEFINE_HETERO(int64_t, double)
 SDDMMCSR_DEFINE_HETERO(int32_t, uint16_t)
 SDDMMCSR_DEFINE_HETERO(int64_t, uint16_t)
 #undef SDDMMCSR_DEFINE_HETERO
-
-// Keep graph-format policy out of the shared DGL dispatch. Unsupported dtypes
-// and graphs restricted to other formats continue through the original path.
-static bool CanUseNativeSDDMMCsr(HeteroGraphPtr graph, NDArray out) {
-  return graph->Context().device_type == kDGLAscend &&
-         out->dtype.code == kDGLFloat &&
-         (out->dtype.bits == 32 || out->dtype.bits == 64) &&
-         graph->SelectFormat(0, CSR_CODE) == SparseFormat::kCSR;
-}
-
-bool TrySDDMMAscend(
-    const std::string& op, HeteroGraphPtr graph, NDArray lhs, NDArray rhs,
-    NDArray out, int lhs_target, int rhs_target) {
-  if (!CanUseNativeSDDMMCsr(graph, out)) return false;
-  const auto bcast = CalcBcastOff(op, lhs, rhs);
-  const auto csr = graph->GetCSRMatrix(0);
-  ATEN_ID_TYPE_SWITCH(graph->DataType(), IdType, {
-    ATEN_FLOAT_TYPE_SWITCH(out->dtype, DType, "Feature data", {
-      SDDMMCsr<kDGLAscend, IdType, DType>(
-          op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target);
-    });
-  });
-  return true;
-}
-
-bool TrySDDMMHeteroAscend(
-    const std::string& op, HeteroGraphPtr graph,
-    const std::vector<NDArray>& lhs, const std::vector<NDArray>& rhs,
-    const std::vector<NDArray>& out, int lhs_target, int rhs_target) {
-  if (graph->Context().device_type != kDGLAscend) return false;
-  CHECK_EQ(out.size(), graph->NumEdgeTypes());
-  if (out.empty()) return true;
-  if (!CanUseNativeSDDMMCsr(graph, out[0])) return false;
-
-  std::vector<CSRMatrix> vec_csr;
-  std::vector<dgl_type_t> lhs_eid, rhs_eid;
-  vec_csr.reserve(out.size());
-  lhs_eid.reserve(out.size());
-  rhs_eid.reserve(out.size());
-  for (dgl_type_t etype = 0; etype < graph->NumEdgeTypes(); ++etype) {
-    vec_csr.push_back(graph->GetCSRMatrix(etype));
-    const auto pair = graph->meta_graph()->FindEdge(etype);
-    lhs_eid.push_back(
-        lhs_target == 0 ? pair.first : lhs_target == 2 ? pair.second : etype);
-    rhs_eid.push_back(
-        rhs_target == 0 ? pair.first : rhs_target == 2 ? pair.second : etype);
-  }
-  // The Ascend hetero adapter derives broadcasting separately for each relation
-  // and never reads a copy operation's unused input vector.
-  ATEN_ID_TYPE_SWITCH(graph->DataType(), IdType, {
-    ATEN_FLOAT_TYPE_SWITCH(out[0]->dtype, DType, "Feature data", {
-      SDDMMCsrHetero<kDGLAscend, IdType, DType>(
-          op, BcastOff{}, vec_csr, lhs, rhs, out, lhs_target, rhs_target,
-          lhs_eid, rhs_eid);
-    });
-  });
-  return true;
-}
 
 // Heterogeneous COO dispatch retains its existing unsupported status.
 template <>

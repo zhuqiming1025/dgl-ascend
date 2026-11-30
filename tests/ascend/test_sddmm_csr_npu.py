@@ -121,6 +121,20 @@ class TestSDDMMCsr(unittest.TestCase):
                                         mapped, counts=counts)
                 self.check(prepared, "dot")
 
+    def test_dot_scratch_alignment_boundaries(self):
+        # One partial sum per 32B input block makes each scratch row grow
+        # from 32B to 64B above 64 FP32 elements or 16 FP64 elements.
+        layouts = ((torch.float32, (63, 64, 65)),
+                   (torch.float64, (15, 16, 17)))
+        for dtype, widths in layouts:
+            for width, mapped, targets in itertools.product(
+                    widths, (False, True), (("e", "e"), ("v", "u"))):
+                with self.subTest(dtype=dtype, width=width, mapped=mapped,
+                                  targets=targets):
+                    prepared = self.prepare(targets, ((width,), (width,)),
+                                            torch.int64, mapped, dtype=dtype)
+                    self.check(prepared, "dot")
+
     def test_float64(self):
         for idtype, mapped, targets in itertools.product(
                 (torch.int32, torch.int64), (False, True),
@@ -130,6 +144,17 @@ class TestSDDMMCsr(unittest.TestCase):
             for op in OPS:
                 with self.subTest(op=op, idtype=idtype, mapped=mapped, targets=targets):
                     self.check(prepared, op)
+
+    def test_float16_is_unsupported(self):
+        for idtype in (torch.int32, torch.int64):
+            prepared = self.prepare(("u", "v"), ((13,), (13,)),
+                                    idtype=idtype, dtype=torch.float16)
+            for op, public in itertools.product(OPS, (False, True)):
+                with self.subTest(op=op, idtype=idtype, public=public):
+                    with self.assertRaisesRegex(
+                            dgl.DGLError, "SDDMMCsr does not support float16"):
+                        run_operator(prepared, op, public=public)
+                    type(self).checked_cases += 1
 
     def test_float64_special_values(self):
         tiny = torch.finfo(torch.float64).tiny
@@ -168,6 +193,20 @@ class TestSDDMMCsr(unittest.TestCase):
         prepared = self.prepare(("u", "v"), ((32771,), (32771,)),
                                 torch.int64, mapped=True, dtype=torch.float64)
         self.check(prepared, "dot")
+
+    def test_float64_dot_broadcast_chunks(self):
+        # Broadcast across feature tiles with partial reduction groups, and
+        # exercise group offsets that are already scalar offsets at width one.
+        layouts = (((17, 1, 13), (1, 257, 13)), ((1, 1), (129, 1)))
+        configurations = ((("u", "v"), False), (("v", "u"), True),
+                          (("e", "e"), False), (("e", "e"), True))
+        for idtype, (targets, mapped), layout in itertools.product(
+                (torch.int32, torch.int64), configurations, layouts):
+            with self.subTest(idtype=idtype, mapped=mapped,
+                              targets=targets, shapes=layout):
+                prepared = self.prepare(targets, layout, idtype, mapped,
+                                        dtype=torch.float64)
+                self.check(prepared, "dot")
 
     def test_dot_width_one_signed_zero(self):
         for dtype in (torch.float32, torch.float64):
@@ -239,12 +278,14 @@ class TestSDDMMCsr(unittest.TestCase):
                     torch.testing.assert_close(result.cpu(), reference, rtol=2e-5, atol=2e-5)
                 type(self).checked_cases += 1
 
-    def test_default_graph_prefers_csr(self):
-        for op in OPS:
+    def test_graph_format_dispatch(self):
+        for op, use_csr in itertools.product(OPS, (False, True)):
             graph = dgl.graph(([2, 0, 2, 1], [0, 1, 1, 2]), num_nodes=3).to(self.device)
+            if use_csr:
+                graph = graph.formats("csr")
             lhs = torch.arange(12, dtype=torch.float32).reshape(3, 4).to(self.device)
             rhs = (lhs + 1).to(self.device)
-            with self.subTest(op=op):
+            with self.subTest(op=op, use_csr=use_csr):
                 actual = dgl.ops.gsddmm(graph, op, None if op == "copy_rhs" else lhs,
                                        None if op == "copy_lhs" else rhs).cpu()
                 left = lhs.cpu()[[2, 0, 2, 1]]
@@ -254,7 +295,7 @@ class TestSDDMMCsr(unittest.TestCase):
                             {"add": torch.add, "sub": torch.sub,
                              "mul": torch.mul, "div": torch.div}[op](left, right))
                 torch.testing.assert_close(actual, expected)
-                self.assertIn("csr", graph.formats()["created"])
+                self.assertEqual(graph.formats()["created"], ["csr" if use_csr else "coo"])
                 type(self).checked_cases += 1
 
 

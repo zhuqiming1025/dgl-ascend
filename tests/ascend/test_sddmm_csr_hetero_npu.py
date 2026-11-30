@@ -196,6 +196,17 @@ class TestSDDMMCsrHetero(unittest.TestCase):
                     self.check(prepared, op)
             self.assertEqual(prepared.graph.formats()["created"], ["csr"])
 
+    def test_float16_is_unsupported(self):
+        for idtype in (torch.int32, torch.int64):
+            prepared = prepare_hetero(self.device, idtype=idtype,
+                                      dtype=torch.float16)
+            for op, public in itertools.product(OPS, (False, True)):
+                with self.subTest(op=op, idtype=idtype, public=public):
+                    with self.assertRaisesRegex(
+                            dgl.DGLError, "SDDMMCsr does not support float16"):
+                        run_hetero(prepared, op, public=public)
+                    type(self).checked_cases += 1
+
     def test_relation_specific_broadcast_and_dot_widths(self):
         layouts = [((3, 1), (1, 5)), ((7,), (2, 1, 7)), ((2, 1, 9), (1, 4, 9))]
         dot_layouts = [((9,), (2, 9)), ((8, 16), (1, 16)), ((3, 1, 65), (1, 2, 65))]
@@ -280,17 +291,18 @@ class TestSDDMMCsrHetero(unittest.TestCase):
                     self.check(prepared, op)
                     self.check(prepared, op, public=True)
 
-    def test_public_inference_and_default_csr_dispatch(self):
+    def test_public_inference_and_explicit_csr_dispatch(self):
         for idtype, dtype, targets in itertools.product(
                 (torch.int32, torch.int64), (torch.float32, torch.float64),
                 (("u", "v"), ("v", "u"), ("e", "v"))):
             prepared = prepare_hetero(self.device, targets, idtype=idtype,
                                       dtype=dtype, default_format=True)
             self.assertEqual(prepared.graph.formats()["created"], ["coo"])
+            prepared.graph = prepared.graph.formats("csr")
             for op in OPS:
                 with self.subTest(op=op, targets=targets, idtype=idtype, dtype=dtype):
                     self.check(prepared, op, public=True)
-                    self.assertIn("csr", prepared.graph.formats()["created"])
+                    self.assertEqual(prepared.graph.formats()["created"], ["csr"])
                     for value in prepared.lhs_npu + prepared.rhs_npu:
                         if value is not None:
                             value.requires_grad_(True)

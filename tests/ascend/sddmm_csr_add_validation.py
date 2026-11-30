@@ -134,7 +134,7 @@ def case_metadata(case, idtype, dtype, mapped, group="accuracy"):
         "key": key,
         "has_edge_map": int(mapped),
         "use_broadcast": int(use_broadcast),
-        "expected_kernel": f"sddmm_csr_add_f{dtype_bits}_i{id_bits}_{key}",
+        "expected_kernel": f"sddmm_csr_f{dtype_bits}_i{id_bits}_{key}",
     }
 
 
@@ -309,13 +309,13 @@ def make_profiler(output_dir):
 
 
 def read_kernel_durations(profile_dir):
-    """Read SDDMMCsrAdd device task durations in microseconds by exact symbol."""
+    """Read shared SDDMMCsr device task durations in microseconds by exact symbol."""
     tasks = []
     for path in sorted(Path(profile_dir).glob("**/ASCEND_PROFILER_OUTPUT/kernel_details.csv")):
         with path.open(newline="") as handle:
             for row in csv.DictReader(handle):
                 name = row["Name"].strip()
-                if name.startswith("sddmm_csr_add_"):
+                if name.startswith("sddmm_csr_f"):
                     tasks.append((float(row["Start Time(us)"].strip()), name,
                                   float(row["Duration(us)"].strip())))
     durations = {}
