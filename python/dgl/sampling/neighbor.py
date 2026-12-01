@@ -28,6 +28,15 @@ def _prepare_edge_arrays(g, arg):
     If the argument is a string, converts g.edata[arg] into a list of NDArrays
     ordered by the edge types.
     """
+    def as_ndarray(entry):
+        # PyTorch converts booleans to bytes for DLPack. Keep the registered
+        # allocation when an Ascend kernel reads a pinned CPU mask.
+        if (F.backend_name == "pytorch" and entry.dtype == torch.bool
+                and entry.device.type == "cpu" and g.is_pinned()
+                and hasattr(torch, "npu") and torch.npu.is_available()):
+            entry = entry.view(torch.uint8)
+        return F.to_dgl_nd(entry)
+
     if isinstance(arg, list) and len(arg) > 0:
         if isinstance(arg[0], nd.NDArray):
             return arg
@@ -39,7 +48,7 @@ def _prepare_edge_arrays(g, arg):
             result = []
             for entry in arg:
                 if F.is_tensor(entry):
-                    result.append(F.to_dgl_nd(entry))
+                    result.append(as_ndarray(entry))
                     dtype = F.dtype(entry)
                     ctx = F.context(entry)
                 else:
@@ -60,7 +69,7 @@ def _prepare_edge_arrays(g, arg):
         arrays = []
         for etype in g.canonical_etypes:
             if arg in g.edges[etype].data:
-                arrays.append(F.to_dgl_nd(g.edges[etype].data[arg]))
+                arrays.append(as_ndarray(g.edges[etype].data[arg]))
             else:
                 arrays.append(nd.array([], ctx=nd.cpu()))
         return arrays
@@ -93,7 +102,7 @@ def sample_etype_neighbors(
     Parameters
     ----------
     g : DGLGraph
-        The graph.  Can only be in CPU. Should only have one node type and one edge type.
+        The graph on CPU or NPU with one node type and one edge type.
     nodes : tensor or dict
         Node IDs to sample neighbors from.
 
@@ -163,8 +172,8 @@ def sample_etype_neighbors(
         raise DGLError(
             "exclude_edges is not supported for sample_etype_neighbors"
         )
-    if g.device != F.cpu():
-        raise DGLError("The graph should be in cpu.")
+    if F.device_type(g.device) not in ("cpu", "npu"):
+        raise DGLError("The graph must be on CPU or NPU.")
     # (BarclayII) because the homogenized graph no longer contains the *name* of edge
     # types, the fanout argument can no longer be a dict of etypes and ints, as opposed
     # to sample_neighbors.
@@ -612,15 +621,11 @@ def _sample_neighbors(
                 "Only PyTorch backend and cpu/npu is supported in fused "
                 "sampling"
             )
-        if F.device_type(g.device) == "npu" and prob is not None:
-            raise DGLError(
-                "Weighted fused sampling (prob/mask) is not supported on "
-                "NPU yet"
-            )
-
         if mapping is None:
             mapping = {}
         mapping_name = "__mapping" + str(os.getpid())
+        if g.is_pinned() and F.device_type(device) == "npu":
+            mapping_name += "_" + str(device)
         if mapping_name not in mapping.keys():
             # The mapping dtype must match the graph idtype: the aten
             # kernel reads it through the IdType template parameter, so an
@@ -631,7 +636,7 @@ def _sample_neighbors(
                     (g.num_nodes(ntype),),
                     -1,
                     dtype=F.int64 if g._idtype_str == "int64" else F.int32,
-                    device=g.device)
+                    device=device)
                 for ntype in g.ntypes
             ]
 
@@ -679,7 +684,7 @@ def _sample_neighbors(
                 dst_node_ids = [
                     utils.toindex(
                         nodes.get(ntype, []), g._idtype_str
-                    ).tousertensor(ctx=F.to_backend_ctx(g._graph.ctx))
+                    ).tousertensor(ctx=device)
                     for ntype in g.ntypes
                 ]
                 node_frames = utils.extract_node_subframes_for_block(
@@ -1010,7 +1015,7 @@ def select_topk(
         if ntype in nodes:
             nodes_all_types.append(F.to_dgl_nd(nodes[ntype]))
         else:
-            nodes_all_types.append(nd.array([], ctx=nd.cpu()))
+            nodes_all_types.append(nd.array([], ctx=utils.to_dgl_context(device)))
 
     if not isinstance(k, dict):
         k_array = [int(k)] * len(g.etypes)

@@ -237,6 +237,17 @@ def index_select(tensor, index):
         pinned memory, then the result is placed into pinned memory as well.
     """
     assert index.dim() == 1, "Index should be 1D tensor."
+    if tensor.device.type == "npu" and index.device.type == "cpu":
+        index = index.to(tensor.device)
+    if index.device.type == "npu" and tensor.device != index.device:
+        from .impl.npu_host import mapped
+
+        alias = mapped(tensor, index.device)
+        try:
+            return torch.ops.graphbolt.index_select(alias, index)
+        finally:
+            torch.npu.current_stream(index.device).synchronize()
+            del alias
     return torch.ops.graphbolt.index_select(tensor, index)
 
 
@@ -467,7 +478,7 @@ class CSCFormatBase:
     def __init__(self, indptr: torch.Tensor, indices: torch.Tensor):
         self.indptr = indptr
         self.indices = indices
-        if not indptr.is_cuda:
+        if indptr.device.type not in ("cuda", "npu"):
             assert self.indptr[-1] == len(
                 self.indices
             ), "The last element of indptr should be the same as the length of indices."

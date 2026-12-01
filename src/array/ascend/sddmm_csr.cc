@@ -14,6 +14,7 @@
 
 #include "../../runtime/workspace.h"
 #include "sddmm_csr.h"
+#include "spmm_csr_general.h"
 
 // All operations share one launcher family and select the computation from tiling.
 #define SDDMMCSR_DECLARE_ENTRY(Name) \
@@ -178,6 +179,15 @@ void SDDMMCsrAscend(const std::string& op, const BcastOff& bcast, const CSRMatri
   const bool has_map = !IsNullArray(csr.data);
   if (num_edges == 0 || bcast.out_len == 0) return;
 
+  CheckAcl(aclrtSetDevice(ctx.device_id));
+#ifdef DGL_USE_PYTORCH_NPU_STREAM
+  c10_npu::getCurrentNPUStream(static_cast<c10::DeviceIndex>(ctx.device_id)).synchronize();
+#endif
+  if (out->dtype.bits == 16) {
+    SDDMMCsrGeneral(op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target);
+    return;
+  }
+
   if (operation == SDDMMCsrOp::CopyLhs) {
     rhs = lhs;
     rhs_target = lhs_target;
@@ -186,10 +196,6 @@ void SDDMMCsrAscend(const std::string& op, const BcastOff& bcast, const CSRMatri
     lhs_target = rhs_target;
   }
 
-  CheckAcl(aclrtSetDevice(ctx.device_id));
-#ifdef DGL_USE_PYTORCH_NPU_STREAM
-  c10_npu::getCurrentNPUStream(static_cast<c10::DeviceIndex>(ctx.device_id)).synchronize();
-#endif
   const auto stream = runtime::getCurrentAscendStream();
   const auto tiling = MakeTiling(operation, bcast, csr, out, lhs_target, rhs_target);
   const size_t lhs_bytes = bcast.lhs_offset.size() * sizeof(int64_t);

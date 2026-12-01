@@ -409,7 +409,10 @@ def _gspmm_hetero(gidx, op, reduce_op, u_len, u_and_e_tuple):
             list_arg_e_etype[dst_id]
         )
 
-    if gidx.num_edges(0) > 0:
+    has_edges = gidx.num_edges(0) > 0
+    if not has_edges and F.device_type(ctx) == "npu":
+        has_edges = any(gidx.num_edges(i) > 0 for i in range(1, num_etypes))
+    if has_edges:
         _CAPI_DGLKernelSpMMHetero(
             gidx,
             op,
@@ -726,50 +729,16 @@ def _segment_reduce(op, feat, offsets):
     -----
     This function does not handle gradients.
     """
+    if op not in ("sum", "max", "min"):
+        raise DGLError("Unsupported reduce op: " + op)
     n = F.shape(offsets)[0] - 1
     out_shp = (n,) + F.shape(feat)[1:]
     ctx = F.context(feat)
     dtype = F.dtype(feat)
     idtype = F.dtype(offsets)
     out = F.zeros(out_shp, dtype, ctx)
-    arg = None
-    if ctx.type in ("npu", "ascend"):
-        # Ascend segment_reduce kernel is buggy for some shapes (507035 vector
-        # core crash). Fall back to a safe per-segment torch computation.
-        import torch as _th
-        offsets_host = F.asnumpy(offsets).tolist()
-        results = []
-        for i in range(n):
-            lo = int(offsets_host[i])
-            hi = int(offsets_host[i + 1])
-            c = feat[lo:hi]
-            if hi > lo:
-                if op == "sum":
-                    results.append(c.sum(0))
-                elif op == "max":
-                    results.append(c.max(0)[0])
-                elif op == "min":
-                    results.append(c.min(0)[0])
-                else:
-                    raise DGLError("Unsupported reduce op: " + op)
-            else:
-                if op == "sum":
-                    results.append(_th.zeros(
-                        tuple(c.shape[1:]), dtype=dtype, device=ctx))
-                elif op == "max":
-                    results.append(_th.full(
-                        tuple(c.shape[1:]),
-                        -1e30 if dtype == _th.float32 else -1e18,
-                        dtype=dtype, device=ctx))
-                elif op == "min":
-                    results.append(_th.full(
-                        tuple(c.shape[1:]),
-                        1e30 if dtype == _th.float32 else 1e18,
-                        dtype=dtype, device=ctx))
-                else:
-                    raise DGLError("Unsupported reduce op: " + op)
-        out = _th.stack(results, 0) if results else _th.zeros(
-            out_shp, dtype=dtype, device=ctx)
+    arg = F.zeros(out_shp, idtype, ctx) if op in ("max", "min") else None
+    if 0 in out_shp:
         return out, arg
     arg_nd = to_dgl_nd_for_write(arg)
     _CAPI_DGLKernelSegmentReduce(
@@ -806,6 +775,8 @@ def _scatter_add(x, idx, m):
     ctx = F.context(x)
     dtype = F.dtype(x)
     out = F.zeros(out_shp, dtype, ctx)
+    if 0 in out_shp or F.shape(x)[0] == 0:
+        return out
     _CAPI_DGLKernelScatterAdd(
         to_dgl_nd(x), to_dgl_nd(idx), to_dgl_nd_for_write(out)
     )
@@ -885,6 +856,8 @@ def _bwd_segment_cmp(feat, arg, m):
     ctx = F.context(feat)
     dtype = F.dtype(feat)
     out = F.zeros(out_shp, dtype, ctx)
+    if 0 in out_shp or F.shape(feat)[0] == 0:
+        return out
     _CAPI_DGLKernelBwdSegmentCmp(
         to_dgl_nd(feat), to_dgl_nd(arg), to_dgl_nd_for_write(out)
     )

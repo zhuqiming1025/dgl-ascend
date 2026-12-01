@@ -103,6 +103,14 @@ def _neighbor_matching(
     # TODO: actually we can add `return_inverse` option for `unique`
     #       function in backend for efficiency.
     if relabel_idx:
+        ctx = F.context(node_label)
+        if F.device_type(ctx) == "npu":
+            # Labels use the smallest original node ID in each cluster.
+            # Count its representatives in ID order to obtain NumPy's sorted
+            # inverse mapping directly on the device.
+            nodes = F.arange(0, num_nodes, node_label.dtype, ctx)
+            representatives = F.astype(node_label == nodes, F.int64)
+            return F.gather_row(F.cumsum(representatives, 0) - 1, node_label)
         node_label_np = F.zerocopy_to_numpy(node_label)
         _, node_label_np = np.unique(node_label_np, return_inverse=True)
         return F.tensor(node_label_np)

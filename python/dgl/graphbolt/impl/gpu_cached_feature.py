@@ -20,7 +20,7 @@ class GPUCachedFeature(Feature):
     recently used (LRU) algorithm as the cache eviction policy. Use
     `gpu_cached_feature` to construct an instance of this class.
 
-    Places the GPU cache to torch.cuda.current_device().
+    The cache resides on the current accelerator device by default.
 
     Parameters
     ----------
@@ -90,15 +90,20 @@ class GPUCachedFeature(Feature):
             The read feature.
         """
         if ids is None:
-            return self._fallback_feature.read()
-        values, missing_index, missing_keys = self._feature.query(
+            values = self._fallback_feature.read()
+            if self._feature.device.type == "npu":
+                values = values.to(self._feature.device)
+            return values
+        cache = self._feature
+        revision = cache.revision
+        values, missing_index, missing_keys = cache.query(
             ids if self._offset == 0 else ids + self._offset
         )
         missing_values = self._fallback_feature.read(
             missing_keys if self._offset == 0 else missing_keys - self._offset
         )
         values[missing_index] = missing_values
-        self._feature.replace(missing_keys, missing_values)
+        cache.replace(missing_keys, missing_values, revision)
         return values
 
     def read_async(self, ids: torch.Tensor):
@@ -127,7 +132,9 @@ class GPUCachedFeature(Feature):
         >>> assert stage + 1 == feature.read_async_num_stages(ids.device)
         >>> result = future.wait()  # result contains the read values.
         """
-        future = self._feature.query(
+        cache = self._feature
+        revision = cache.revision
+        future = cache.query(
             ids if self._offset == 0 else ids + self._offset, async_op=True
         )
 
@@ -164,7 +171,9 @@ class GPUCachedFeature(Feature):
             def wait(self):
                 """Returns the stored value when invoked."""
                 missing_values = self.missing_values_future.wait()
-                self.feature.replace(self.missing_keys, missing_values)
+                self.feature.replace(
+                    self.missing_keys, missing_values, revision
+                )
                 self.values[self.missing_index] = missing_values
                 values = self.values
                 # Ensure there is no memory leak.
@@ -173,7 +182,7 @@ class GPUCachedFeature(Feature):
                 return values
 
         yield _Waiter(
-            self._feature,
+            cache,
             values,
             missing_index,
             missing_keys,
@@ -195,7 +204,7 @@ class GPUCachedFeature(Feature):
         int
             The number of stages of the read_async operation.
         """
-        assert ids_device.type == "cuda"
+        assert ids_device.type in ("cuda", "npu")
         return 1 + self._fallback_feature.read_async_num_stages(ids_device)
 
     def size(self):
@@ -235,17 +244,27 @@ class GPUCachedFeature(Feature):
         if ids is None:
             feat0 = value[:1]
             self._fallback_feature.update(value)
-            cache_size = min(
-                bytes_to_number_of_items(self.cache_size_in_bytes, feat0),
-                value.shape[0],
+            device = self._feature.device
+            cache_size = (
+                0
+                if value.shape[0] == 0
+                else min(
+                    bytes_to_number_of_items(self.cache_size_in_bytes, feat0),
+                    value.shape[0],
+                )
             )
             self._feature = None  # Destroy the existing cache first.
             self._feature = self._cache_type(
-                (cache_size,) + feat0.shape[1:], feat0.dtype
+                (cache_size,) + feat0.shape[1:], feat0.dtype, device=device
             )
         else:
             self._fallback_feature.update(value, ids)
-            self._feature.replace(ids, value)
+            if self._feature.device.type == "npu":
+                ids = ids.to(self._feature.device)
+                value = value.to(self._feature.device)
+            self._feature.replace(
+                ids if self._offset == 0 else ids + self._offset, value
+            )
 
     @property
     def cache_size_in_bytes(self):
@@ -261,11 +280,12 @@ class GPUCachedFeature(Feature):
 def gpu_cached_feature(
     fallback_features: Union[Feature, Dict[FeatureKey, Feature]],
     max_cache_size_in_bytes: int,
+    device=None,
 ) -> Union[GPUCachedFeature, Dict[FeatureKey, GPUCachedFeature]]:
     r"""GPU cached feature wrapping a fallback feature. It uses the least
     recently used (LRU) algorithm as the cache eviction policy.
 
-    Places the GPU cache to torch.cuda.current_device().
+    The cache resides on the current accelerator device by default.
 
     Parameters
     ----------
@@ -273,11 +293,16 @@ def gpu_cached_feature(
         The fallback feature(s).
     max_cache_size_in_bytes : int
         The capacity of the GPU cache in bytes.
+    device : torch.device, optional
+        Target accelerator for the cache.
     Returns
     -------
     Union[GPUCachedFeature, Dict[FeatureKey, GPUCachedFeature]]
         The feature(s) wrapped with GPUCachedFeature.
     """
     return wrap_with_cached_feature(
-        GPUCachedFeature, fallback_features, max_cache_size_in_bytes
+        GPUCachedFeature,
+        fallback_features,
+        max_cache_size_in_bytes,
+        device=device,
     )

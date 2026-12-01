@@ -234,9 +234,9 @@ def pack_traces(traces, types):
     Parameters
     ----------
     traces : Tensor
-        A 2-dimensional node ID tensor.  Must be on CPU and either ``int32`` or ``int64``.
+        A 2-dimensional node ID tensor.  Must be on CPU or NPU and either ``int32`` or ``int64``.
     types : Tensor
-        A 1-dimensional node type ID tensor.  Must be on CPU and either ``int32`` or ``int64``.
+        A 1-dimensional node type ID tensor.  Must be on CPU or NPU and either ``int32`` or ``int64``.
 
     Returns
     -------
@@ -252,7 +252,7 @@ def pack_traces(traces, types):
 
     Notes
     -----
-    The returned tensors are on CPU.
+    The returned tensors are on the input device.
 
     Examples
     --------
@@ -290,12 +290,11 @@ def pack_traces(traces, types):
     >>> vids[1], vtypes[1]
     (tensor([0, 1, 1, 3, 0, 0, 0]), tensor([0, 0, 1, 0, 0, 1, 0]))
     """
-    assert (
-        F.is_tensor(traces) and F.context(traces) == F.cpu()
-    ), "traces must be a CPU tensor"
-    assert (
-        F.is_tensor(types) and F.context(types) == F.cpu()
-    ), "types must be a CPU tensor"
+    if not F.is_tensor(traces) or not F.is_tensor(types):
+        raise TypeError("traces and types must be tensors")
+    ctx = F.context(traces)
+    if F.context(types) != ctx or F.device_type(ctx) not in ("cpu", "npu", "ascend"):
+        raise ValueError("traces and types must be on the same CPU or NPU device")
     traces = F.to_dgl_nd(traces)
     types = F.to_dgl_nd(types)
 

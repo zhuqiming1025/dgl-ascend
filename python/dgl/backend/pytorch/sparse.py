@@ -847,14 +847,13 @@ class SegmentReduce(th.autograd.Function):
     def forward(ctx, op, x, offsets):
         y, arg = _segment_reduce(op, x, offsets)
         ctx.save_for_backward(arg, offsets)
-        ctx.backward_cache = op
+        ctx.backward_cache = op, x.shape[0]
         return y
 
     @staticmethod
     def backward(ctx, dy):
-        op = ctx.backward_cache
+        op, m = ctx.backward_cache
         arg, offsets = ctx.saved_tensors
-        m = offsets[-1].item()
         if op == "sum":
             offsets = offsets[1:]
             # To address the issue of trailing zeros, related issue:
@@ -1014,7 +1013,8 @@ class GATHERMM(th.autograd.Function):
             raise ValueError(
                 "Expected dimension of B is 3. Got " + str(B.dim())
             )
-        N = len(idx_b) if idx_a is None else len(idx_a)
+        rows = idx_a if idx_a is not None else idx_b
+        N = A.shape[0] if rows is None else len(rows)
         C = th.zeros((N, B.shape[2]), device=A.device, dtype=A.dtype)
         C = _gather_mm(A, B, C, idx_a, idx_b)
         ctx.backward_cache = A, B, idx_a, idx_b
@@ -1024,6 +1024,12 @@ class GATHERMM(th.autograd.Function):
     def backward(ctx, dZ):
         A, B, idx_a, idx_b = ctx.backward_cache
         A_grad = B_grad = None
+        if dZ.shape[0] == 0:
+            return (
+                th.zeros_like(A) if ctx.needs_input_grad[0] else None,
+                th.zeros_like(B) if ctx.needs_input_grad[1] else None,
+                None, None,
+            )
         if ctx.needs_input_grad[0]:
             #  Compute A_grad = Out_grad * B^T
             A_grad = th.zeros(A.shape, device=A.device, dtype=A.dtype)
@@ -1192,25 +1198,12 @@ def csrmask(gidxA, A_weights, gidxB):
 
 
 def segment_mm(A, B, seglen_A):
-    # The Ascend C++ SegmentMM dispatch is not implemented (LOG(FATAL)); fall
-    # back to a pure-torch implementation that is valid on both CPU and NPU.
     if A.device.type == "cpu":
         C = []
         off = 0
         for i in range(B.shape[0]):
             C.append(A[off : off + seglen_A[i]] @ B[i])
             off += seglen_A[i]
-        return th.cat(C)
-    elif A.device.type in ("npu", "ascend"):
-        C = []
-        off = 0
-        # Copy to host once (avoid per-element implicit D2H syncs in the
-        # loop below); keep CPU tensors as-is.
-        seglen_host = seglen_A.cpu() if seglen_A.device.type in ("npu", "cuda") else seglen_A
-        for i in range(B.shape[0]):
-            n = int(seglen_host[i])
-            C.append(A[off : off + n] @ B[i])
-            off += n
         return th.cat(C)
     else:
         args = _cast_if_autocast_enabled(A, B, seglen_A)
@@ -1219,13 +1212,7 @@ def segment_mm(A, B, seglen_A):
 
 
 def gather_mm(A, B, idx_A=None, idx_B=None):
-    # The Ascend C++ GatherMM dispatch is not implemented (LOG(FATAL)); fall
-    # back to a pure-torch implementation that is valid on both CPU and NPU.
     if A.device.type == "cpu":
-        A = A[idx_A] if idx_A is not None else A
-        B = B[idx_B] if idx_B is not None else B
-        return th.bmm(A.unsqueeze(1), B).squeeze(1)
-    elif A.device.type in ("npu", "ascend"):
         A = A[idx_A] if idx_A is not None else A
         B = B[idx_B] if idx_B is not None else B
         return th.bmm(A.unsqueeze(1), B).squeeze(1)

@@ -1,254 +1,141 @@
-#include "kernel_operator.h"
+#include "sparse_output_buffer.h"
 
 using namespace AscendC;
 
-// --- CSRSliceMatrix pass 1a: mark valid_col[cols[k]] = k ---
-// valid_col is pre-initialized to -1 via aclrtMemsetAsync (DMA engine) before this kernel runs.
-template <typename IdxT>
-class KernelCsrSliceMatrixMark {
- public:
-  __aicore__ inline KernelCsrSliceMatrixMark() {}
-
-  __aicore__ inline void Init(
-      GM_ADDR cols, GM_ADDR valid_col,
-      uint32_t ncols, uint32_t num_cols) {
-    cols_gm.SetGlobalBuffer((__gm__ IdxT *)cols, ncols);
-    valid_col_gm.SetGlobalBuffer((__gm__ int64_t *)valid_col, num_cols);
-    ncols_ = ncols;
+namespace {
+template <typename Id>
+__aicore__ inline void SliceMatrix(
+    GM_ADDR ptr, GM_ADDR indices, GM_ADDR edge_ids, GM_ADDR selected_rows,
+    GM_ADDR lookup, GM_ADDR offsets, GM_ADDR counts, GM_ADDR flags,
+    GM_ADDR out_col, GM_ADDR out_data, int64_t count, int64_t rows, int64_t cols) {
+  constexpr uint32_t tile = 256;
+  constexpr uint32_t lanes = sizeof(Id) / sizeof(int32_t), per_word = 64 / lanes;
+  constexpr int64_t cache_limit = 4096;
+  const int64_t chunk = (count - 1) / GetBlockNum() + 1;
+  const int64_t first = GetBlockIdx() * chunk;
+  const int64_t end = first + chunk < count ? first + chunk : count;
+  const bool emit = offsets != nullptr;
+  const auto* indptr = reinterpret_cast<const __gm__ Id*>(ptr);
+  const auto* seeds = reinterpret_cast<const __gm__ Id*>(selected_rows);
+  const auto* eids = reinterpret_cast<const __gm__ Id*>(edge_ids);
+  GlobalTensor<Id> source, map;
+  source.SetGlobalBuffer(reinterpret_cast<__gm__ Id*>(indices));
+  map.SetGlobalBuffer(reinterpret_cast<__gm__ Id*>(lookup));
+  TPipe pipe;
+  SparseOutputBuffer<int64_t> lengths;
+  SparseOutputBuffer<int32_t> status;
+  SparseOutputBuffer<Id> out, data;
+  if (emit) {
+    if (first >= end) return;
+    const int64_t start = reinterpret_cast<const __gm__ int64_t*>(offsets)[first];
+    out.Init(&pipe, out_col, start);
+    data.Init(&pipe, out_data, start);
+  } else {
+    status.Init(&pipe, flags, GetBlockIdx());
+    lengths.Init(&pipe, counts, first);
   }
-
-  __aicore__ inline void Process() {
-    uint32_t block_id = GetBlockIdx();
-    uint32_t block_num = GetBlockNum();
-    uint32_t chunk = (ncols_ + block_num - 1) / block_num;
-    uint32_t start = block_id * chunk;
-    uint32_t end = (start + chunk > ncols_) ? ncols_ : start + chunk;
-    for (uint32_t k = start; k < end; k++) {
-      IdxT col = cols_gm.GetValue(k);
-      valid_col_gm.SetValue(static_cast<uint32_t>(col), static_cast<int64_t>(k));
-    }
+  TBuf<TPosition::VECCALC> tmp, cache_buf;
+  pipe.InitBuffer(tmp, 4 * tile * sizeof(Id));
+  auto ids = tmp.Get<Id>(), mapped = ids[tile];
+  auto addr = ids[2 * tile].template ReinterpretCast<uint32_t>();
+  auto mask = ids[3 * tile].template ReinterpretCast<uint8_t>();
+  const auto pad = DataCopyPadExtParams<Id>{false, 0, 0, 0};
+  const bool cached = cols > 0 && cols <= cache_limit;
+  LocalTensor<Id> cache;
+  if (cached) {
+    // One extra invalid entry, isolated from the DMA's padded last block.
+    pipe.InitBuffer(cache_buf, (cols + 16) * sizeof(Id));
+    cache = cache_buf.Get<Id>();
+    DataCopyPad(cache, map, DataCopyExtParams{1, static_cast<uint32_t>(cols * sizeof(Id)), 0, 0, 0}, pad);
+    cache.SetValue(cols + 8, static_cast<Id>(-1));
+    PipeBarrier<PIPE_ALL>();
   }
-
- private:
-  GlobalTensor<IdxT> cols_gm;
-  GlobalTensor<int64_t> valid_col_gm;
-  uint32_t ncols_;
-};
-
-extern "C" __global__ __aicore__ void csr_slice_matrix_mark_valid_col_int32(
-    GM_ADDR cols, GM_ADDR valid_col, GM_ADDR tiling_ptr) {
-  GlobalTensor<uint32_t> tilingGm;
-  tilingGm.SetGlobalBuffer((__gm__ uint32_t *)tiling_ptr, 2);
-  uint32_t ncols = tilingGm.GetValue(0);
-  uint32_t num_cols = tilingGm.GetValue(1);
-  KernelCsrSliceMatrixMark<int32_t> op;
-  op.Init(cols, valid_col, ncols, num_cols);
-  op.Process();
-}
-
-extern "C" __global__ __aicore__ void csr_slice_matrix_mark_valid_col_int64(
-    GM_ADDR cols, GM_ADDR valid_col, GM_ADDR tiling_ptr) {
-  GlobalTensor<uint32_t> tilingGm;
-  tilingGm.SetGlobalBuffer((__gm__ uint32_t *)tiling_ptr, 2);
-  uint32_t ncols = tilingGm.GetValue(0);
-  uint32_t num_cols = tilingGm.GetValue(1);
-  KernelCsrSliceMatrixMark<int64_t> op;
-  op.Init(cols, valid_col, ncols, num_cols);
-  op.Process();
-}
-
-// --- CSRSliceMatrix pass 1c: prefix sum (count valid edges per row) ---
-// Single-block: reads valid_col (already fully init+marked), writes ret_indptr
-template <typename IdxT>
-class KernelCsrSliceMatrixPrefix {
- public:
-  __aicore__ inline KernelCsrSliceMatrixPrefix() {}
-
-  __aicore__ inline void Init(
-      GM_ADDR indptr, GM_ADDR indices,
-      GM_ADDR rows, GM_ADDR valid_col,
-      GM_ADDR ret_indptr,
-      uint32_t nrows, uint32_t num_cols,
-      uint32_t orig_nrows, uint32_t orig_nnz) {
-    indptr_gm.SetGlobalBuffer((__gm__ IdxT *)indptr, orig_nrows + 1);
-    indices_gm.SetGlobalBuffer((__gm__ IdxT *)indices, orig_nnz);
-    rows_gm.SetGlobalBuffer((__gm__ IdxT *)rows, nrows);
-    valid_col_gm.SetGlobalBuffer((__gm__ int64_t *)valid_col, num_cols);
-    ret_indptr_gm.SetGlobalBuffer((__gm__ IdxT *)ret_indptr, nrows + 1);
-    nrows_ = nrows;
-  }
-
-  __aicore__ inline void Process() {
-    if (GetBlockIdx() != 0) return;
-    IdxT total = 0;
-    ret_indptr_gm.SetValue(0, 0);
-    for (uint32_t i = 0; i < nrows_; i++) {
-      IdxT row = rows_gm.GetValue(i);
-      IdxT start = indptr_gm.GetValue(static_cast<uint32_t>(row));
-      IdxT end = indptr_gm.GetValue(static_cast<uint32_t>(row) + 1);
-      IdxT count = 0;
-      for (IdxT p = start; p < end; p++) {
-        IdxT col = indices_gm.GetValue(static_cast<uint32_t>(p));
-        if (valid_col_gm.GetValue(static_cast<uint32_t>(col)) != -1) {
-          count++;
+  int32_t invalid = 0;
+  for (int64_t i = first; i < end; ++i) {
+    const Id row = seeds[i];
+    int64_t kept = 0;
+    if (row < 0 || row >= rows) {
+      invalid = 1;
+    } else {
+      const int64_t begin = indptr[row], limit = indptr[row + 1];
+      for (int64_t pos = begin; pos < limit; pos += tile) {
+        const uint32_t n = limit - pos < tile ? limit - pos : tile;
+        if (n < 16) {
+          for (uint32_t j = 0; j < n; ++j) {
+            const Id id = source.GetValue(pos + j);
+            const Id value = id < 0 || id >= cols ? Id{-1} :
+                (cached ? cache.GetValue(id) : map.GetValue(id));
+            if (value < 0) continue;
+            if (emit) {
+              out.Append(value);
+              data.Append(eids ? eids[pos + j] : static_cast<Id>(pos + j));
+            }
+            ++kept;
+          }
+          continue;
         }
-      }
-      total += count;
-      ret_indptr_gm.SetValue(i + 1, total);
-    }
-  }
-
- private:
-  GlobalTensor<IdxT> indptr_gm;
-  GlobalTensor<IdxT> indices_gm;
-  GlobalTensor<IdxT> rows_gm;
-  GlobalTensor<int64_t> valid_col_gm;
-  GlobalTensor<IdxT> ret_indptr_gm;
-  uint32_t nrows_;
-};
-
-extern "C" __global__ __aicore__ void csr_slice_matrix_prefix_int32(
-    GM_ADDR indptr, GM_ADDR indices,
-    GM_ADDR rows, GM_ADDR valid_col,
-    GM_ADDR ret_indptr,
-    GM_ADDR tiling_ptr) {
-  GlobalTensor<uint32_t> tilingGm;
-  tilingGm.SetGlobalBuffer((__gm__ uint32_t *)tiling_ptr, 4);
-  uint32_t nrows = tilingGm.GetValue(0);
-  uint32_t num_cols = tilingGm.GetValue(1);
-  uint32_t orig_nrows = tilingGm.GetValue(2);
-  uint32_t orig_nnz = tilingGm.GetValue(3);
-  KernelCsrSliceMatrixPrefix<int32_t> op;
-  op.Init(indptr, indices, rows, valid_col, ret_indptr, nrows, num_cols, orig_nrows, orig_nnz);
-  op.Process();
-}
-
-extern "C" __global__ __aicore__ void csr_slice_matrix_prefix_int64(
-    GM_ADDR indptr, GM_ADDR indices,
-    GM_ADDR rows, GM_ADDR valid_col,
-    GM_ADDR ret_indptr,
-    GM_ADDR tiling_ptr) {
-  GlobalTensor<uint32_t> tilingGm;
-  tilingGm.SetGlobalBuffer((__gm__ uint32_t *)tiling_ptr, 4);
-  uint32_t nrows = tilingGm.GetValue(0);
-  uint32_t num_cols = tilingGm.GetValue(1);
-  uint32_t orig_nrows = tilingGm.GetValue(2);
-  uint32_t orig_nnz = tilingGm.GetValue(3);
-  KernelCsrSliceMatrixPrefix<int64_t> op;
-  op.Init(indptr, indices, rows, valid_col, ret_indptr, nrows, num_cols, orig_nrows, orig_nnz);
-  op.Process();
-}
-
-// --- CSRSliceMatrix pass 2: copy valid edges with column remap ---
-template <typename IdxT>
-class KernelCsrSliceMatrixCopy {
- public:
-  __aicore__ inline KernelCsrSliceMatrixCopy() {}
-
-  __aicore__ inline void Init(
-      GM_ADDR indptr, GM_ADDR indices, GM_ADDR data_or_null,
-      GM_ADDR rows, GM_ADDR valid_col,
-      GM_ADDR ret_indptr, GM_ADDR ret_indices, GM_ADDR ret_data,
-      uint32_t nrows, int32_t has_data, uint32_t num_cols,
-      uint32_t orig_nrows, uint32_t orig_nnz) {
-    indptr_gm.SetGlobalBuffer((__gm__ IdxT *)indptr, orig_nrows + 1);
-    indices_gm.SetGlobalBuffer((__gm__ IdxT *)indices, orig_nnz);
-    if (has_data)
-      data_gm.SetGlobalBuffer((__gm__ IdxT *)data_or_null, orig_nnz);
-    rows_gm.SetGlobalBuffer((__gm__ IdxT *)rows, nrows);
-    valid_col_gm.SetGlobalBuffer((__gm__ int64_t *)valid_col, num_cols);
-    ret_indptr_gm.SetGlobalBuffer((__gm__ IdxT *)ret_indptr, nrows + 1);
-    ret_indices_gm.SetGlobalBuffer((__gm__ IdxT *)ret_indices, nrows + 2);
-    ret_data_gm.SetGlobalBuffer((__gm__ IdxT *)ret_data, nrows + 2);
-    nrows_ = nrows;
-    has_data_ = has_data;
-  }
-
-  __aicore__ inline void Process() {
-    uint32_t block_id = GetBlockIdx();
-    uint32_t block_num = GetBlockNum();
-    uint32_t chunk = (nrows_ + block_num - 1) / block_num;
-    uint32_t start = block_id * chunk;
-    uint32_t end = (start + chunk > nrows_) ? nrows_ : start + chunk;
-    for (uint32_t i = start; i < end; i++) {
-      IdxT row = rows_gm.GetValue(i);
-      IdxT src_off = indptr_gm.GetValue(static_cast<uint32_t>(row));
-      IdxT src_end = indptr_gm.GetValue(static_cast<uint32_t>(row) + 1);
-      IdxT dst_off = ret_indptr_gm.GetValue(i);
-      for (IdxT p = src_off; p < src_end; p++) {
-        IdxT col = indices_gm.GetValue(static_cast<uint32_t>(p));
-        int64_t new_col = valid_col_gm.GetValue(static_cast<uint32_t>(col));
-        if (new_col != -1) {
-          uint32_t dp = static_cast<uint32_t>(dst_off);
-          ret_indices_gm.SetValue(dp, static_cast<IdxT>(new_col));
-          if (has_data_)
-            ret_data_gm.SetValue(dp, data_gm.GetValue(static_cast<uint32_t>(p)));
-          else
-            ret_data_gm.SetValue(dp, p);
-          dst_off++;
+        DataCopyPad(ids, source[pos],
+                    DataCopyExtParams{1, static_cast<uint32_t>(n * sizeof(Id)), 0, 0, 0}, pad);
+        SetFlag<HardEvent::MTE2_S>(0);
+        WaitFlag<HardEvent::MTE2_S>(0);
+        for (uint32_t j = 0; j < n; ++j) {
+          const Id id = ids.GetValue(j);
+          if (cached) {
+            const uint32_t offset = (id < 0 || id >= cols ? cols + 8 : id) * sizeof(Id);
+            addr.SetValue(j * lanes, offset);
+            if constexpr (lanes == 2) addr.SetValue(j * lanes + 1, offset + 4);
+          } else {
+            mapped.SetValue(j, id < 0 || id >= cols ? Id{-1} : map.GetValue(id));
+          }
+        }
+        SetFlag<HardEvent::S_V>(0);
+        WaitFlag<HardEvent::S_V>(0);
+        if (cached) {
+          Gather(mapped.template ReinterpretCast<uint32_t>(), cache.template ReinterpretCast<uint32_t>(),
+                 addr, 0, n * lanes);
+          PipeBarrier<PIPE_V>();
+        }
+        // The high word suffices to distinguish nonnegative int64 IDs from -1.
+        CompareScalar(mask, mapped.template ReinterpretCast<int32_t>(), int32_t{-1},
+                      CMPMODE::EQ, ((n * lanes + 63) / 64) * 64);
+        SetFlag<HardEvent::V_S>(0);
+        WaitFlag<HardEvent::V_S>(0);
+        auto words = mask.template ReinterpretCast<uint64_t>();
+        for (uint32_t j = 0; j < n; j += per_word) {
+          uint64_t hits = ~words.GetValue(j / per_word);
+          if constexpr (lanes == 2) hits = (hits >> 1) & 0x5555555555555555ULL;
+          if (n - j < per_word) hits &= (uint64_t{1} << ((n - j) * lanes)) - 1;
+          kept += GetBitCount<1>(hits);
+          while (emit && hits) {
+            const uint32_t k = j + __builtin_ctzll(hits) / lanes;
+            out.Append(mapped.GetValue(k));
+            data.Append(eids ? eids[pos + k] : static_cast<Id>(pos + k));
+            hits &= hits - 1;
+          }
         }
       }
     }
+    if (!emit) lengths.Append(kept);
   }
-
- private:
-  GlobalTensor<IdxT> indptr_gm;
-  GlobalTensor<IdxT> indices_gm;
-  GlobalTensor<IdxT> data_gm;
-  GlobalTensor<IdxT> rows_gm;
-  GlobalTensor<int64_t> valid_col_gm;
-  GlobalTensor<IdxT> ret_indptr_gm;
-  GlobalTensor<IdxT> ret_indices_gm;
-  GlobalTensor<IdxT> ret_data_gm;
-  uint32_t nrows_;
-  int32_t has_data_;
-};
-
-struct CsrSliceMatrixCopyTiling {
-  uint32_t nrows;
-  int32_t has_data;
-  uint32_t num_cols;
-  uint32_t orig_nrows;
-  uint32_t orig_nnz;
-};
-
-extern "C" __global__ __aicore__ void csr_slice_matrix_copy_int32(
-    GM_ADDR indptr, GM_ADDR indices, GM_ADDR data_or_null,
-    GM_ADDR rows, GM_ADDR valid_col,
-    GM_ADDR ret_indptr, GM_ADDR ret_indices, GM_ADDR ret_data,
-    GM_ADDR tiling_ptr) {
-  GlobalTensor<uint32_t> tilingGm;
-  tilingGm.SetGlobalBuffer((__gm__ uint32_t *)tiling_ptr, 5);
-  uint32_t nrows = tilingGm.GetValue(0);
-  uint32_t has_data = tilingGm.GetValue(1);
-  uint32_t num_cols = tilingGm.GetValue(2);
-  uint32_t orig_nrows = tilingGm.GetValue(3);
-  uint32_t orig_nnz = tilingGm.GetValue(4);
-  KernelCsrSliceMatrixCopy<int32_t> op;
-  op.Init(indptr, indices, data_or_null, rows, valid_col,
-          ret_indptr, ret_indices, ret_data, nrows,
-          static_cast<int32_t>(has_data), num_cols,
-          orig_nrows, orig_nnz);
-  op.Process();
+  if (emit) {
+    out.Flush();
+    data.Flush();
+  } else {
+    lengths.Flush();
+    status.Append(invalid);
+    status.Flush();
+  }
 }
+}  // namespace
 
-extern "C" __global__ __aicore__ void csr_slice_matrix_copy_int64(
-    GM_ADDR indptr, GM_ADDR indices, GM_ADDR data_or_null,
-    GM_ADDR rows, GM_ADDR valid_col,
-    GM_ADDR ret_indptr, GM_ADDR ret_indices, GM_ADDR ret_data,
-    GM_ADDR tiling_ptr) {
-  GlobalTensor<uint32_t> tilingGm;
-  tilingGm.SetGlobalBuffer((__gm__ uint32_t *)tiling_ptr, 5);
-  uint32_t nrows = tilingGm.GetValue(0);
-  uint32_t has_data = tilingGm.GetValue(1);
-  uint32_t num_cols = tilingGm.GetValue(2);
-  uint32_t orig_nrows = tilingGm.GetValue(3);
-  uint32_t orig_nnz = tilingGm.GetValue(4);
-  KernelCsrSliceMatrixCopy<int64_t> op;
-  op.Init(indptr, indices, data_or_null, rows, valid_col,
-          ret_indptr, ret_indices, ret_data, nrows,
-          static_cast<int32_t>(has_data), num_cols,
-          orig_nrows, orig_nnz);
-  op.Process();
+extern "C" __global__ __aicore__ void csr_slice_matrix(
+    GM_ADDR ptr, GM_ADDR indices, GM_ADDR edge_ids, GM_ADDR selected_rows,
+    GM_ADDR lookup, GM_ADDR offsets, GM_ADDR counts, GM_ADDR flags,
+    GM_ADDR out_col, GM_ADDR out_data, int64_t count, int64_t rows,
+    int64_t cols, uint32_t bits) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#define SLICE(Id) SliceMatrix<Id>(ptr, indices, edge_ids, selected_rows, lookup, offsets, counts, flags, out_col, out_data, count, rows, cols)
+  if (bits == 32) SLICE(int32_t);
+  else SLICE(int64_t);
+#undef SLICE
 }
-

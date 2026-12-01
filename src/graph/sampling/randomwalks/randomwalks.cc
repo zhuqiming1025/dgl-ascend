@@ -14,8 +14,8 @@
 #include <vector>
 
 #ifdef DGL_USE_ASCEND
-#include <acl/acl.h>
-#include <acl/acl_rt.h>
+#include "../../../array/ascend/sparse_structure.h"
+#include "../../../array/ascend/random_walk.h"
 #endif
 
 #include "../../../c_api_common.h"
@@ -42,9 +42,13 @@ void CheckRandomWalkInputs(
   // CHECK_SAME_CONTEXT(seeds, metapath);
 
   if (hg->IsPinned()) {
-    CHECK_EQ(seeds->ctx.device_type, kDGLCUDA)
+    bool device_seeds = seeds->ctx.device_type == kDGLCUDA;
+#ifdef DGL_USE_ASCEND
+    device_seeds |= seeds->ctx.device_type == kDGLAscend;
+#endif
+    CHECK(device_seeds)
         << "Expected seeds (" << seeds->ctx << ")"
-        << " to be on the GPU when the graph is pinned.";
+        << " to be on an accelerator when the graph is pinned.";
   } else if (hg->Context() != seeds->ctx) {
     LOG(FATAL) << "Expected seeds (" << seeds->ctx << ")"
                << " to have the same "
@@ -76,30 +80,7 @@ std::tuple<IdArray, IdArray, TypeArray> RandomWalk(
   std::pair<IdArray, IdArray> result;
 #ifdef DGL_USE_ASCEND
   if (seeds->ctx.device_type == kDGLAscend) {
-    // Ascend: no native RandomWalk kernel. Run on CPU and copy back.
-    // TODO(Ascend): implement a native RandomWalk NPU kernel and call it
-    // directly here, removing this CPU fallback once available.
-    // torch_npu-side ordering of seeds/prob is handled by the python stream
-    // bridge; CopyTo flushes the default ACL stream, so the D2H copies read
-    // up-to-date data.
-    DGLContext cpu_ctx{kDGLCPU, 0};
-    auto hg_cpu = HeteroGraph::CopyTo(hg, cpu_ctx);
-    IdArray seeds_cpu = seeds.CopyTo(cpu_ctx);
-    TypeArray metapath_cpu = metapath.CopyTo(cpu_ctx);
-    std::vector<FloatArray> prob_cpu;
-    for (auto& p : prob)
-      prob_cpu.push_back(IsNullArray(p) ? p : p.CopyTo(cpu_ctx));
-    ATEN_ID_TYPE_SWITCH(seeds->dtype, IdxType, {
-      vtypes = impl::GetNodeTypesFromMetapath<kDGLCPU, IdxType>(
-          hg_cpu, metapath_cpu);
-      result = impl::RandomWalk<kDGLCPU, IdxType>(
-          hg_cpu, seeds_cpu, metapath_cpu, prob_cpu);
-    });
-    // Copy-backs use the sync aclrtMemcpy path; no extra sync is needed.
-    result.first = result.first.CopyTo(seeds->ctx);
-    result.second = result.second.CopyTo(seeds->ctx);
-    vtypes = vtypes.CopyTo(seeds->ctx);
-    return std::make_tuple(result.first, result.second, vtypes);
+    return RandomWalkAscend(hg, seeds, metapath, prob, 0.);
   }
 #endif
   ATEN_XPU_SWITCH_CUDA(seeds->ctx.device_type, XPU, "RandomWalk", {
@@ -119,6 +100,10 @@ std::tuple<IdArray, IdArray, TypeArray> RandomWalkWithRestart(
   CHECK(restart_prob >= 0 && restart_prob < 1)
       << "restart probability must belong to [0, 1)";
 
+#ifdef DGL_USE_ASCEND
+  if (seeds->ctx.device_type == kDGLAscend)
+    return RandomWalkAscend(hg, seeds, metapath, prob, restart_prob);
+#endif
   TypeArray vtypes;
   std::pair<IdArray, IdArray> result;
   ATEN_XPU_SWITCH_CUDA(seeds->ctx.device_type, XPU, "RandomWalkWithRestart", {
@@ -138,6 +123,12 @@ std::tuple<IdArray, IdArray, TypeArray> RandomWalkWithStepwiseRestart(
   CheckRandomWalkInputs(hg, seeds, metapath, prob);
   // TODO(BarclayII): check the elements of restart probability
 
+#ifdef DGL_USE_ASCEND
+  if (seeds->ctx.device_type == kDGLAscend) {
+    CHECK_EQ(restart_prob.NumElements(), metapath.NumElements());
+    return RandomWalkAscend(hg, seeds, metapath, prob, 0., restart_prob);
+  }
+#endif
   TypeArray vtypes;
   std::pair<IdArray, IdArray> result;
   ATEN_XPU_SWITCH_CUDA(
@@ -155,10 +146,16 @@ std::tuple<IdArray, IdArray, TypeArray> RandomWalkWithStepwiseRestart(
 std::tuple<IdArray, IdArray, IdArray> SelectPinSageNeighbors(
     const IdArray src, const IdArray dst, const int64_t num_samples_per_node,
     const int64_t k) {
-  assert(
-      (src->ndim == 1) && (dst->ndim == 1) &&
-      (src->shape[0] % num_samples_per_node == 0) &&
-      (src->shape[0] == dst->shape[0]));
+  CHECK_GT(num_samples_per_node, 0);
+  CHECK_GE(k, 0);
+  CHECK_EQ(src->ndim, 1);
+  CHECK_EQ(dst->ndim, 1);
+  CHECK_EQ(src.NumElements(), dst.NumElements());
+  CHECK_EQ(src.NumElements() % num_samples_per_node, 0);
+#ifdef DGL_USE_ASCEND
+  if (src->ctx.device_type == kDGLAscend)
+    return aten::ascend::SelectPinSageNeighbors(src, dst, num_samples_per_node, k);
+#endif
   std::tuple<IdArray, IdArray, IdArray> result;
 
   ATEN_XPU_SWITCH_CUDA((src->ctx).device_type, XPU, "SelectPinSageNeighbors", {

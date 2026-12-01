@@ -2853,7 +2853,7 @@ def sort_csr_by_tag(g, tag, tag_offset_name="_TAG_OFFSET", tag_type="node"):
 
     Note that the function will not change the edge ID neither
     how the edge features are stored. The input graph must
-    allow CSR format. The graph must be on CPU.
+    allow CSR format. The graph and tags must reside on the same CPU or Ascend device.
 
     If the input graph is heterogenous, it must have only one edge
     type and two node types (i.e., source and destination node types).
@@ -2939,7 +2939,7 @@ def sort_csr_by_tag(g, tag, tag_offset_name="_TAG_OFFSET", tag_type="node"):
         _, dst = g.edges()
         tag = F.gather_row(tag, F.tensor(dst))
     assert len(tag) == g.num_edges()
-    num_tags = int(F.asnumpy(F.max(tag, 0))) + 1
+    num_tags = int(F.asnumpy(F.max(tag, 0))) + 1 if len(tag) else 0
     tag_arr = F.zerocopy_to_dgl_ndarray(tag)
     new_g = g.clone()
     new_g._graph, tag_pos_arr = _CAPI_DGLHeteroSortOutEdges(
@@ -2982,7 +2982,7 @@ def sort_csc_by_tag(g, tag, tag_offset_name="_TAG_OFFSET", tag_type="node"):
 
     Note that the function will not change the edge ID neither
     how the edge features are stored. The input graph must
-    allow CSC format. The graph must be on CPU.
+    allow CSC format. The graph and tags must reside on the same CPU or Ascend device.
 
     If the input graph is heterogenous, it must have only one edge
     type and two node types (i.e., source and destination node types).
@@ -3065,7 +3065,7 @@ def sort_csc_by_tag(g, tag, tag_offset_name="_TAG_OFFSET", tag_type="node"):
         src, _ = g.edges()
         tag = F.gather_row(tag, F.tensor(src))
     assert len(tag) == g.num_edges()
-    num_tags = int(F.asnumpy(F.max(tag, 0))) + 1
+    num_tags = int(F.asnumpy(F.max(tag, 0))) + 1 if len(tag) else 0
     tag_arr = F.zerocopy_to_dgl_ndarray(tag)
     new_g = g.clone()
     new_g._graph, tag_pos_arr = _CAPI_DGLHeteroSortInEdges(
@@ -3249,23 +3249,6 @@ def reorder_graph(
             [4],
             [0]]), '_ID': tensor([1, 2, 3, 4, 0])}
     """
-    # The edge-permute path (custom/src/dst) uses edge_subgraph which on the
-    # Ascend backend does not yet preserve the induced edge order correctly.
-    # Fall back to CPU and move the result back (DGL notes several permutation
-    # algorithms are CPU-only).
-    if g.device.type in ("npu", "ascend"):
-        cfg = dict(permute_config) if permute_config else None
-        if cfg is not None:
-            if "edges_perm" in cfg:
-                cfg = dict(cfg)
-                cfg["edges_perm"] = F.copy_to(cfg["edges_perm"], F.cpu())
-            if "nodes_perm" in cfg:
-                cfg = dict(cfg)
-                cfg["nodes_perm"] = F.copy_to(cfg["nodes_perm"], F.cpu())
-        rg = reorder_graph(
-            g.cpu(), node_permute_algo, edge_permute_algo, store_ids, cfg
-        )
-        return rg.to(g.device)
     # sanity checks
     if not g.is_homogeneous:
         raise DGLError("Only homogeneous graphs are supported.")
@@ -3285,6 +3268,11 @@ def reorder_graph(
             "Unexpected edge_permute_algo is specified: {}. Expected algos: {}".format(
                 edge_permute_algo, expected_edge_algo
             )
+        )
+
+    if F.device_type(g.device) in ("npu", "ascend"):
+        return _reorder_graph_ascend(
+            g, node_permute_algo, edge_permute_algo, store_ids, permute_config or {}
         )
 
     g.edata["__orig__"] = F.arange(0, g.num_edges(), g.idtype, g.device)
@@ -3393,6 +3381,54 @@ def reorder_graph(
     return rg
 
 
+def _reorder_graph_ascend(g, node_algo, edge_algo, store_ids, config):
+    def permutation(ids, size, name):
+        ids = F.copy_to(F.tensor(ids, g.idtype), g.device)
+        if F.ndim(ids) != 1 or F.shape(ids)[0] != size:
+            raise DGLError("Invalid length or shape for " + name)
+        ordered = F.arange(0, size, g.idtype, g.device)
+        if size and not (F.gather_row(ids, F.argsort(ids, 0, False)) == ordered).all().item():
+            raise DGLError(name + " must be a permutation")
+        return ids
+
+    if node_algo == "custom":
+        if "nodes_perm" not in config:
+            raise DGLError("nodes_perm is required for custom node reordering")
+        node_ids = permutation(config["nodes_perm"], g.num_nodes(), "nodes_perm")
+    elif node_algo == "rcmk":
+        node_ids = rcmk_perm(g)
+    elif node_algo == "metis":
+        if "k" not in config:
+            raise DGLError("Partition parts 'k' is required for metis.")
+        node_ids = metis_perm(g, config["k"])
+    else:
+        node_ids = F.arange(0, g.num_nodes(), g.idtype, g.device)
+
+    src, dst = g.formats("coo").edges(order="eid")
+    if node_algo is not None:
+        inverse = F.astype(F.argsort(node_ids, 0, False), g.idtype)
+        src, dst = F.gather_row(inverse, src), F.gather_row(inverse, dst)
+    if edge_algo == "custom":
+        if "edges_perm" not in config:
+            raise DGLError("edges_perm is required for custom edge reordering")
+        edge_ids = permutation(config["edges_perm"], g.num_edges(), "edges_perm")
+    else:
+        edge_ids = F.astype(F.argsort(src if edge_algo == "src" else dst, 0, False), g.idtype)
+
+    result = convert.graph(
+        (F.gather_row(src, edge_ids), F.gather_row(dst, edge_ids)),
+        num_nodes=g.num_nodes(), idtype=g.idtype, device=g.device,
+    )
+    for name, feature in g.ndata.items():
+        result.ndata[name] = F.gather_row(feature, node_ids)
+    for name, feature in g.edata.items():
+        result.edata[name] = F.gather_row(feature, edge_ids)
+    if store_ids:
+        result.ndata[NID] = node_ids
+        result.edata[EID] = edge_ids
+    return result
+
+
 DGLGraph.reorder_graph = utils.alias_func(reorder_graph)
 
 
@@ -3413,6 +3449,11 @@ def metis_perm(g, k):
     iterable[int]
         The nodes permutation.
     """
+    if F.device_type(g.device) == "npu":
+        pids = metis_partition_assignment(g, k)
+        if pids is None:
+            return F.arange(0, 0, g.idtype, g.device)
+        return F.astype(F.argsort(pids, 0, False), g.idtype)
     pids = metis_partition_assignment(
         g if g.device == F.cpu() else g.to(F.cpu()), k
     )
@@ -3435,6 +3476,8 @@ def rcmk_perm(g):
     iterable[int]
         The nodes permutation.
     """
+    if F.device_type(g.device) == "npu":
+        return F.from_dgl_nd(_CAPI_DGLRCMKAscend(g._graph))
     fmat = "csr"
     allowed_fmats = sum(g.formats().values(), [])
     if fmat not in allowed_fmats:

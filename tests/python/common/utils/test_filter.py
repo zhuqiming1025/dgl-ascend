@@ -83,8 +83,9 @@ def test_filter_multistream(idtype):
     # this is a smoke test to ensure we do not trip any internal assertions
     import torch
 
-    s = torch.cuda.Stream(device=F.ctx())
-    with torch.cuda.stream(s):
+    device_api = getattr(torch, F.ctx().type)
+    s = device_api.Stream(device=F.ctx())
+    with device_api.stream(s):
         # we must do multiple runs such that the stream is busy as we launch
         # work
         for i in range(10):

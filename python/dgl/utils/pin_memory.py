@@ -5,6 +5,14 @@ from .._ffi.function import _init_api
 from ..base import DGLError
 
 
+def _uses_ascend_host_pinning(tensor):
+    if F.backend_name != "pytorch" or tensor.device.type != "cpu":
+        return False
+    import torch
+
+    return hasattr(torch, "npu") and torch.npu.is_available()
+
+
 def pin_memory_inplace(tensor):
     """Register the tensor into pinned memory in-place (i.e. without copying).
     Users are required to save the returned dgl.ndarray object to avoid being unpinned.
@@ -28,47 +36,71 @@ def pin_memory_inplace(tensor):
 
     # needs to be writable to allow in-place modification
     try:
-        nd_array = F.zerocopy_to_dgl_ndarray_for_write(tensor)
+        if _uses_ascend_host_pinning(tensor):
+            # Register the actual slice, including its storage offset. Boolean
+            # DLPack exports must also alias the source instead of casting it.
+            nd_array = F.to_dgl_nd(_ascend_pinned_rows_view(tensor))
+        else:
+            nd_array = F.zerocopy_to_dgl_ndarray_for_write(tensor)
         nd_array.pin_memory_()
         return nd_array
     except Exception as e:
         raise DGLError("Failed to pin memory in-place due to: {}".format(e))
 
 
+def _ascend_pinned_rows_view(tensor):
+    if not tensor.is_contiguous():
+        raise DGLError("Ascend pinned row access requires contiguous host storage.")
+    # DGL exports booleans to DLPack as uint8. A dtype view preserves the
+    # pinned allocation and lets scatter write into the original CPU tensor.
+    return tensor.view(F.uint8) if tensor.dtype == F.bool else tensor
+
+
+def _is_dgl_pinned(tensor):
+    return bool(_CAPI_DGLIsPinned(F.to_dgl_nd(_ascend_pinned_rows_view(tensor))))
+
+
 def gather_pinned_tensor_rows(tensor, rows):
-    """Directly gather rows from a CPU tensor given an indices array on CUDA devices,
-    and returns the result on the same CUDA device without copying.
+    """Directly gather rows from a CPU tensor using indices on a CUDA or Ascend device.
+    Return the selected rows on the device holding the indices.
 
     Parameters
     ----------
     tensor : Tensor
         The tensor.  Must be in pinned memory.
     rows : Tensor
-        The rows to gather.  Must be a CUDA tensor.
+        The rows to gather.  Must be a CUDA or Ascend tensor.
 
     Returns
     -------
     Tensor
         The result with the same device as :attr:`rows`.
     """
-    return F.from_dgl_nd(
-        _CAPI_DGLIndexSelectCPUFromGPU(F.to_dgl_nd(tensor), F.to_dgl_nd(rows))
+    host = tensor
+    if F.device_type(F.context(rows)) == "npu":
+        host = _ascend_pinned_rows_view(tensor)
+    result = F.from_dgl_nd(
+        _CAPI_DGLIndexSelectCPUFromGPU(F.to_dgl_nd(host), F.to_dgl_nd(rows))
     )
+    return F.astype(result, tensor.dtype) if host is not tensor else result
 
 
 def scatter_pinned_tensor_rows(dest, rows, source):
-    """Directly scatter rows from a GPU tensor given an indices array on CUDA devices,
-    to a pinned tensor on the CPU.
+    """Directly scatter rows from a CUDA or Ascend tensor into a pinned CPU tensor.
 
     Parameters
     ----------
     dest : Tensor
         The tensor on the CPU to scatter rows to. Must be in pinned memory.
     rows : Tensor
-        The rows to scatter. Must be a CUDA tensor with unique entries.
+        The rows to scatter. Must be on the source device and contain unique entries.
     source : Tensor
-        The tensor on the GPU to scatter rows from.
+        The device tensor to scatter rows from.
     """
+    if F.device_type(F.context(rows)) == "npu":
+        if dest.dtype != source.dtype:
+            raise DGLError("Source and destination must have the same dtype.")
+        dest = _ascend_pinned_rows_view(dest)
     _CAPI_DGLIndexScatterGPUToCPU(
         F.to_dgl_nd(dest), F.to_dgl_nd(rows), F.to_dgl_nd(source)
     )

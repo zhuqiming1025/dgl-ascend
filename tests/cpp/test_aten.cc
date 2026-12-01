@@ -1,6 +1,8 @@
 #include <dgl/array.h>
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "./common.h"
 
 using namespace dgl;
@@ -176,6 +178,94 @@ TEST(ArrayTest, Arith) {
 #endif
 };
 
+#ifdef DGL_USE_ASCEND
+template <typename T>
+void CheckAscendBinaryArithmetic() {
+  using Arrays = IdArray (*)(IdArray, IdArray);
+  using ScalarRight = IdArray (*)(IdArray, int64_t);
+  using ScalarLeft = IdArray (*)(int64_t, IdArray);
+  struct Operation {
+    const char* name;
+    Arrays arrays;
+    ScalarRight right;
+    ScalarLeft left;
+  };
+#define BINARY_CASE(name) {#name, aten::name, aten::name, aten::name}
+  const Operation ops[] = {
+      BINARY_CASE(Add), BINARY_CASE(Sub), BINARY_CASE(Mul), BINARY_CASE(Div),
+      BINARY_CASE(Mod), BINARY_CASE(LT), BINARY_CASE(GT), BINARY_CASE(LE),
+      BINARY_CASE(GE), BINARY_CASE(EQ), BINARY_CASE(NE)};
+#undef BINARY_CASE
+
+  for (int size : {0, 1, 70003}) {
+    SCOPED_TRACE(size);
+    std::vector<T> a(size), b(size);
+    for (int i = 0; i < size; ++i) {
+      a[i] = (i % 21) - 10;
+      b[i] = (i % 7) + 1;
+      if (i % 2 == 0) b[i] = -b[i];
+    }
+    const int64_t scalar = sizeof(T) == 8 ? -(int64_t{1} << 40) - 3 : -3;
+    auto x = NDArray::FromVector(a, CPU);
+    auto y = NDArray::FromVector(b, CPU);
+    auto dx = x.CopyTo(NPU);
+    auto dy = y.CopyTo(NPU);
+    auto compare = [](IdArray actual, IdArray expected) {
+      ASSERT_EQ(actual->ctx, NPU);
+      ASSERT_EQ(actual->dtype, expected->dtype);
+      ASSERT_EQ(actual->shape[0], expected->shape[0]);
+      ASSERT_EQ(actual.ToVector<T>(), expected.ToVector<T>());
+    };
+    for (const auto& op : ops) {
+      SCOPED_TRACE(op.name);
+      compare(op.arrays(dx, dy), op.arrays(x, y));
+      compare(op.right(dx, scalar), op.right(x, scalar));
+      compare(op.left(scalar, dy), op.left(scalar, y));
+    }
+  }
+}
+
+TEST(ArrayTest, AscendBinaryArithmetic) {
+  CheckAscendBinaryArithmetic<int32_t>();
+  CheckAscendBinaryArithmetic<int64_t>();
+}
+
+TEST(ArrayTest, AscendVectorScanAndCompaction) {
+  // Exercise both sides of the parallel-scan threshold and a partial last
+  // tile. The second core's NonZero indices must be relative to the array.
+  for (int64_t n : {8191, 8192, 8193, 70003}) {
+    std::vector<int64_t> values(n), positions, prefix{0};
+    for (int64_t i = 0; i < n; ++i) {
+      if (i % 7 < 3) {
+        values[i] = (i & 1) ? -(int64_t{1} << 32) : (int64_t{1} << 32);
+        positions.push_back(i);
+      }
+      prefix.push_back(prefix.back() + values[i]);
+    }
+    auto array = NDArray::FromVector(values, NPU);
+    EXPECT_EQ(aten::NonZero(array).ToVector<int64_t>(), positions);
+    EXPECT_EQ(aten::CumSum(array, true).ToVector<int64_t>(), prefix);
+    auto narrowed = aten::AsNumBits(array, 32);
+    EXPECT_EQ(narrowed.ToVector<int32_t>(), std::vector<int32_t>(n, 0));
+  }
+}
+
+TEST(ArrayTest, AscendVectorWordArithmetic) {
+  const int64_t min = std::numeric_limits<int64_t>::min();
+  const int64_t max = std::numeric_limits<int64_t>::max();
+  const int64_t x = (int64_t{1} << 53) + 1;
+  auto a = NDArray::FromVector(std::vector<int64_t>{min, max, x, -x}, NPU);
+  auto b = NDArray::FromVector(std::vector<int64_t>{-1, 3, -3, 3}, NPU);
+  EXPECT_EQ(aten::Div(a, b).ToVector<int64_t>(),
+            (std::vector<int64_t>{min, max / 3, x / -3, -x / 3}));
+  EXPECT_EQ(aten::Mod(a, b).ToVector<int64_t>(),
+            (std::vector<int64_t>{0, max % 3, x % -3, -x % 3}));
+  const int64_t first = (int64_t{1} << 32) - 5;
+  auto ids = aten::Range(first, first + 1029, 64, NPU).ToVector<int64_t>();
+  for (int64_t i = 0; i < 1029; ++i) ASSERT_EQ(ids[i], first + i);
+}
+#endif
+
 template <typename IDX>
 void _TestHStack(DGLContext ctx) {
   IdArray a = aten::Range(0, 100, sizeof(IDX) * 8, ctx);
@@ -206,6 +296,42 @@ void _TestIndexSelect(DGLContext ctx) {
   IdArray c = aten::IndexSelect(a, b);
   ASSERT_TRUE(ArrayEQ<IDX>(b, c));
 }
+
+#ifdef DGL_USE_ASCEND
+TEST(ArrayTest, AscendIndexSelectFeatureRows) {
+  // Exercise multiple cores, both index widths, singleton and zero-width rows,
+  // and rows larger than one DMA tile.
+  for (int width : {0, 1, 3, 33, 1025}) {
+    const int rows = 259;
+    auto input = aten::Range(0, rows * width, 64, NPU);
+    auto features = input.CreateView({rows, 1, width}, input->dtype);
+    for (int bits : {32, 64}) {
+      std::vector<int32_t> indices;
+      std::vector<int64_t> expected;
+      for (int i = 0; i < 177; ++i) {
+        const int row = (711 - i) % rows;
+        indices.push_back(row);
+        for (int col = 0; col < width; ++col)
+          expected.push_back(row * width + col);
+      }
+      auto ids = aten::AsNumBits(NDArray::FromVector(indices, NPU), bits);
+      auto out = aten::IndexSelect(features, ids);
+      ASSERT_EQ(out->ndim, 3);
+      ASSERT_EQ(out->shape[0], 177);
+      ASSERT_EQ(out->shape[1], 1);
+      ASSERT_EQ(out->shape[2], width);
+      if (width)
+        ASSERT_EQ(out.CreateView({out.NumElements()}, out->dtype).ToVector<int64_t>(), expected);
+      auto empty = aten::IndexSelect(features, aten::NewIdArray(0, NPU, bits));
+      ASSERT_EQ(empty->shape[0], 0);
+      ASSERT_EQ(empty->shape[2], width);
+    }
+  }
+  auto a = aten::Range(0, 8, 64, NPU);
+  ASSERT_THROW(aten::IndexSelect(a, NDArray::FromVector(std::vector<int32_t>{-1}, NPU)),
+               dmlc::Error);
+}
+#endif
 
 TEST(ArrayTest, TestIndexSelect) {
   _TestIndexSelect<int32_t>(CPU);
@@ -1464,3 +1590,38 @@ TEST(ArrayTest, BFloatCast) {
     ASSERT_FLOAT_EQ(a, a_casted);
   }
 }
+
+#ifdef DGL_USE_ASCEND
+TEST(ArrayTest, DirectCsrCooBfloat16) {
+  const DGLDataType dtype{kDGLBfloat, 16, 1};
+  auto feature = [&](float a, float b) {
+    auto host = NDArray::Empty({2, 1}, dtype, CPU);
+    Ptr<BFloat16>(host)[0] = a;
+    Ptr<BFloat16>(host)[1] = b;
+    return host.CopyTo(NPU);
+  };
+  auto lhs = feature(1, 3), rhs = feature(2, 4);
+  auto spmm_expected = feature(4, 6), sddmm_expected = feature(7, 3);
+  for (uint8_t bits : {32, 64}) {
+    auto ptr = aten::Range(0, 3, bits, NPU);
+    auto idx = aten::Range(0, 2, bits, NPU);
+    auto eid = aten::VecToIdArray(std::vector<int64_t>{1, 0}, bits, NPU);
+    aten::CSRMatrix csr(2, 2, ptr, idx, eid);
+    aten::COOMatrix coo(2, 2, idx, idx, eid);
+    for (bool use_csr : {true, false}) {
+      auto spmm = NDArray::Empty({2, 1}, dtype, NPU);
+      auto sddmm = NDArray::Empty({2, 1}, dtype, NPU);
+      auto null = aten::NullArray();
+      if (use_csr) {
+        aten::CSRSpMM("mul", "sum", csr, lhs, rhs, spmm, {null, null});
+        aten::CSRSDDMM("add", csr, lhs, rhs, sddmm, 0, 2);
+      } else {
+        aten::COOSpMM("mul", "sum", coo, lhs, rhs, spmm, {null, null});
+        aten::COOSDDMM("add", coo, lhs, rhs, sddmm, 0, 2);
+      }
+      ASSERT_TRUE(ArrayEQ<uint16_t>(spmm, spmm_expected));
+      ASSERT_TRUE(ArrayEQ<uint16_t>(sddmm, sddmm_expected));
+    }
+  }
+}
+#endif

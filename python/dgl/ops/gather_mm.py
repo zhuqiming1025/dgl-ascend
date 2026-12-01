@@ -29,6 +29,8 @@ def gather_mm(a, b, *, idx_b):
     """
     N, D1 = F.shape(a)
     R, _, D2 = F.shape(b)
+    if F.device_type(F.context(a)) in ("npu", "ascend"):
+        return F.gather_mm(a, b, None, idx_b)
     if N > 1000000 or D1 > 8 or D2 > 8:
         # Use segment_mm for large workload
         import torch

@@ -104,10 +104,13 @@ class SparseGradOptimizer(abc.ABC):
             ):
                 # device is only set if the grads are on a GPU
                 self._comm_setup()
-            elif backend == "hccl" and any(emb._tensor.device.type == "npu" for emb in self._params):
-                # For HCCL/NPU: embedding is on NPU even if gradient landed on CPU
-                # due to NPU autograd limitations. Force comm mode.
-                self._device = th.device("npu", self._rank % th.npu.device_count())
+            elif backend in ("", "hccl") and any(
+                emb.weight.device.type == "npu" for emb in self._params
+            ):
+                # Empty ranks and CPU-side losses still update the NPU shard.
+                self._device = next(
+                    emb.weight.device for emb in self._params if emb.weight.device.type == "npu"
+                )
                 self._comm_setup()
             else:
                 self._shared_setup()
@@ -173,30 +176,31 @@ class SparseGradOptimizer(abc.ABC):
                     )
 
                 # we need to combine gradients from multiple forward paths
-                if len(emb._trace) == 0:
+                trace = [(ids, data.grad) for ids, data in emb._trace if data.grad is not None]
+                if not trace:
                     idx = th.zeros((0,), dtype=th.long, device=self._device)
                     grad = th.zeros(
                         (0, emb.embedding_dim),
                         dtype=th.float32,
                         device=self._device,
                     )
-                elif len(emb._trace) == 1:
+                elif len(trace) == 1:
                     # the special case where we can use the tensors as is
                     # without any memcpy's
-                    idx, grad = emb._trace[0]
-                    grad = grad.grad.data
+                    idx, grad = trace[0]
                 else:
                     idx = []
                     grad = []
-                    for i, data in emb._trace:
+                    for i, data_grad in trace:
                         idx.append(i)
-                        grad.append(data.grad.data)
+                        grad.append(data_grad)
                     idx = th.cat(idx, dim=0)
                     grad = th.cat(grad, dim=0)
 
                 # Use hccl for Ascend devices, nccl for NVIDIA devices
-                backend = th.distributed.get_backend() if th.distributed.is_initialized() else ""
-                if backend == "hccl":
+                if self._device.type == "npu":
+                    idx = idx.to(self._device)
+                    grad = grad.to(self._device)
                     (
                         idx_in[emb_name],
                         grad_in[emb_name],
@@ -237,9 +241,9 @@ class SparseGradOptimizer(abc.ABC):
                 idx = []
                 grad = []
                 for i, data in emb._trace:
-                    idx.append(i)
                     if data.grad is None:
                         continue
+                    idx.append(i)
                     grad.append(data.grad.data)
                 # If the sparse embedding is not used in the previous forward step
                 # The idx and grad will be empty, initialize them as empty tensors to

@@ -1,9 +1,14 @@
 #ifdef DGL_USE_ASCEND
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
-#include <torch/extension.h>
 
+#include "ascend/array_sequence.h"
 #include "ascend/concat_tiling.h"
+#include "ascend/index_select.h"
+#include "ascend/labor_sampling.h"
+#include "ascend/pinned_graph.h"
+#include "ascend/special_sampling.h"
+#include "ascend/sparse_structure.h"
 #endif
 /**
  *  Copyright (c) 2019-2022 by Contributors
@@ -24,6 +29,7 @@
 #include "./arith.h"
 #include "./array_op.h"
 #include "./kernel_decl.h"
+#include "ascend/float_type_switch.h"
 
 using namespace dgl::runtime;
 
@@ -166,29 +172,18 @@ NDArray IndexSelect(NDArray array, IdArray index) {
   NDArray ret;
   CHECK_GE(array->ndim, 1) << "Only support array with at least 1 dimension";
   CHECK_EQ(index->ndim, 1) << "Index array must be an 1D array.";
-  // if array is not pinned, index has the same context as array
-  // if array is pinned, op dispatching depends on the context of index
-  CHECK_VALID_CONTEXT(array, index);
 #ifdef DGL_USE_ASCEND
-  if (index->ctx.device_type == kDGLAscend ||
-      array->ctx.device_type == kDGLAscend) {
+  if (index->ctx.device_type == kDGLAscend)
+    return ascend::GatherIndexedRows(array, index);
+#endif
+  CHECK_VALID_CONTEXT(array, index);
+  ATEN_XPU_SWITCH_CUDA(index->ctx.device_type, XPU, "IndexSelect", {
     ATEN_DTYPE_SWITCH(array->dtype, DType, "values", {
       ATEN_ID_TYPE_SWITCH(index->dtype, IdType, {
-        ret = impl::IndexSelect<kDGLAscend, DType, IdType>(
-            array, index);
+        ret = impl::IndexSelect<XPU, DType, IdType>(array, index);
       });
     });
-  } else
-#endif
-  {
-    ATEN_XPU_SWITCH_CUDA(index->ctx.device_type, XPU, "IndexSelect", {
-      ATEN_DTYPE_SWITCH(array->dtype, DType, "values", {
-        ATEN_ID_TYPE_SWITCH(index->dtype, IdType, {
-          ret = impl::IndexSelect<XPU, DType, IdType>(array, index);
-        });
-      });
-    });
-  }
+  });
   return ret;
 }
 
@@ -240,6 +235,11 @@ NDArray IndexSelect(NDArray array, int64_t start, int64_t end) {
 }
 
 NDArray Scatter(NDArray array, IdArray indices) {
+#ifdef DGL_USE_ASCEND
+  if (array->ctx.device_type == kDGLAscend) {
+    return impl::ScatterAscend(array, indices);
+  }
+#endif
   NDArray ret;
   ATEN_XPU_SWITCH(array->ctx.device_type, XPU, "Scatter", {
     ATEN_DTYPE_SWITCH(array->dtype, DType, "values", {
@@ -257,29 +257,27 @@ void Scatter_(IdArray index, NDArray value, NDArray out) {
   CHECK_SAME_CONTEXT(index, out);
   CHECK_EQ(value->shape[0], index->shape[0]);
   if (index->shape[0] == 0) return;
+#ifdef DGL_USE_ASCEND
   if (value->ctx.device_type == kDGLAscend) {
-    DGLContext cpu_ctx{kDGLCPU, 0};
-    auto index_cpu = index.CopyTo(cpu_ctx);
-    auto value_cpu = value.CopyTo(cpu_ctx);
-    auto out_cpu = out.CopyTo(cpu_ctx);
+    impl::ScatterAscend(index, value, out);
+    return;
+  }
+#endif
+  ATEN_XPU_SWITCH_CUDA(value->ctx.device_type, XPU, "Scatter_", {
     ATEN_DTYPE_SWITCH(value->dtype, DType, "values", {
       ATEN_ID_TYPE_SWITCH(index->dtype, IdType, {
-        impl::Scatter_<kDGLCPU, DType, IdType>(index_cpu, value_cpu, out_cpu);
+        impl::Scatter_<XPU, DType, IdType>(index, value, out);
       });
     });
-    out.CopyFrom(out_cpu);
-  } else {
-    ATEN_XPU_SWITCH_CUDA(value->ctx.device_type, XPU, "Scatter_", {
-      ATEN_DTYPE_SWITCH(value->dtype, DType, "values", {
-        ATEN_ID_TYPE_SWITCH(index->dtype, IdType, {
-          impl::Scatter_<XPU, DType, IdType>(index, value, out);
-        });
-      });
-    });
-  }
+  });
 }
 
 NDArray Repeat(NDArray array, IdArray repeats) {
+#ifdef DGL_USE_ASCEND
+  if (array->ctx.device_type == kDGLAscend) {
+    return impl::RepeatAscend(array, repeats);
+  }
+#endif
   NDArray ret;
   ATEN_XPU_SWITCH(array->ctx.device_type, XPU, "Repeat", {
     ATEN_DTYPE_SWITCH(array->dtype, DType, "values", {
@@ -293,24 +291,16 @@ NDArray Repeat(NDArray array, IdArray repeats) {
 
 IdArray Relabel_(const std::vector<IdArray>& arrays) {
   IdArray ret;
+#ifdef DGL_USE_ASCEND
   if (arrays[0]->ctx.device_type == kDGLAscend) {
-    DGLContext cpu_ctx{kDGLCPU, 0};
-    std::vector<IdArray> arrays_cpu;
-    arrays_cpu.reserve(arrays.size());
-    for (const auto& arr : arrays) {
-      arrays_cpu.push_back(arr.CopyTo(cpu_ctx));
-    }
-    ATEN_ID_TYPE_SWITCH(arrays[0]->dtype, IdType, {
-      ret = impl::Relabel_<kDGLCPU, IdType>(arrays_cpu);
-    });
-    ret = ret.CopyTo(arrays[0]->ctx);
-  } else {
-    ATEN_XPU_SWITCH_CUDA(arrays[0]->ctx.device_type, XPU, "Relabel_", {
-      ATEN_ID_TYPE_SWITCH(arrays[0]->dtype, IdType, {
-        ret = impl::Relabel_<XPU, IdType>(arrays);
-      });
-    });
+    return impl::RelabelAscend(arrays);
   }
+#endif
+  ATEN_XPU_SWITCH_CUDA(arrays[0]->ctx.device_type, XPU, "Relabel_", {
+    ATEN_ID_TYPE_SWITCH(arrays[0]->dtype, IdType, {
+      ret = impl::Relabel_<XPU, IdType>(arrays);
+    });
+  });
   return ret;
 }
 
@@ -460,6 +450,14 @@ NDArray ConcatND(const std::vector<NDArray>& arrays, int64_t dim) {
 template <typename ValueType>
 std::tuple<NDArray, IdArray, IdArray> Pack(NDArray array, ValueType pad_value) {
   std::tuple<NDArray, IdArray, IdArray> ret;
+#ifdef DGL_USE_ASCEND
+  if (array->ctx.device_type == kDGLAscend) {
+    ATEN_DTYPE_SWITCH(array->dtype, DType, "array", {
+      ret = impl::PackAscend(array, static_cast<DType>(pad_value));
+    });
+    return ret;
+  }
+#endif
   ATEN_XPU_SWITCH(array->ctx.device_type, XPU, "Pack", {
     ATEN_DTYPE_SWITCH(array->dtype, DType, "array", {
       ret = impl::Pack<XPU, DType>(array, static_cast<DType>(pad_value));
@@ -478,6 +476,11 @@ template std::tuple<NDArray, IdArray, IdArray> Pack<float>(NDArray, float);
 template std::tuple<NDArray, IdArray, IdArray> Pack<double>(NDArray, double);
 
 std::pair<NDArray, IdArray> ConcatSlices(NDArray array, IdArray lengths) {
+#ifdef DGL_USE_ASCEND
+  if (array->ctx.device_type == kDGLAscend) {
+    return impl::ConcatSlicesAscend(array, lengths);
+  }
+#endif
   std::pair<NDArray, IdArray> ret;
   ATEN_XPU_SWITCH(array->ctx.device_type, XPU, "ConcatSlices", {
     ATEN_DTYPE_SWITCH(array->dtype, DType, "array", {
@@ -490,6 +493,11 @@ std::pair<NDArray, IdArray> ConcatSlices(NDArray array, IdArray lengths) {
 }
 
 IdArray CumSum(IdArray array, bool prepend_zero) {
+#ifdef DGL_USE_ASCEND
+  if (array->ctx.device_type == kDGLAscend) {
+    return impl::CumSumAscend(array, prepend_zero);
+  }
+#endif
   IdArray ret;
   ATEN_XPU_SWITCH_CUDA(array->ctx.device_type, XPU, "CumSum", {
     ATEN_ID_TYPE_SWITCH(array->dtype, IdType, {
@@ -500,6 +508,11 @@ IdArray CumSum(IdArray array, bool prepend_zero) {
 }
 
 IdArray NonZero(NDArray array) {
+#ifdef DGL_USE_ASCEND
+  if (array->ctx.device_type == kDGLAscend) {
+    return impl::NonZeroAscend(array);
+  }
+#endif
   IdArray ret;
   ATEN_XPU_SWITCH_CUDA(array->ctx.device_type, XPU, "NonZero", {
     ATEN_ID_TYPE_SWITCH(
@@ -514,21 +527,16 @@ std::pair<IdArray, IdArray> Sort(IdArray array, const int num_bits) {
     return std::make_pair(array, idx);
   }
   std::pair<IdArray, IdArray> ret;
+#ifdef DGL_USE_ASCEND
   if (array->ctx.device_type == kDGLAscend) {
-    DGLContext cpu_ctx{kDGLCPU, 0};
-    auto array_cpu = array.CopyTo(cpu_ctx);
-    ATEN_ID_TYPE_SWITCH(array->dtype, IdType, {
-      ret = impl::Sort<kDGLCPU, IdType>(array_cpu, num_bits);
-    });
-    ret.first = ret.first.CopyTo(array->ctx);
-    ret.second = ret.second.CopyTo(array->ctx);
-  } else {
-    ATEN_XPU_SWITCH_CUDA(array->ctx.device_type, XPU, "Sort", {
-      ATEN_ID_TYPE_SWITCH(array->dtype, IdType, {
-        ret = impl::Sort<XPU, IdType>(array, num_bits);
-      });
-    });
+    return impl::SortAscend(array, num_bits);
   }
+#endif
+  ATEN_XPU_SWITCH_CUDA(array->ctx.device_type, XPU, "Sort", {
+    ATEN_ID_TYPE_SWITCH(array->dtype, IdType, {
+      ret = impl::Sort<XPU, IdType>(array, num_bits);
+    });
+  });
   return ret;
 }
 
@@ -552,6 +560,10 @@ bool CSRIsNonZero(CSRMatrix csr, int64_t row, int64_t col) {
   CHECK(row >= 0 && row < csr.num_rows) << "Invalid row index: " << row;
   CHECK(col >= 0 && col < csr.num_cols) << "Invalid col index: " << col;
   bool ret = false;
+#ifdef DGL_USE_ASCEND
+  if (csr.indptr->ctx.device_type == kDGLAscend)
+    return ascend::IsNonZero(csr, row, col);
+#endif
   ATEN_CSR_SWITCH_CUDA(csr, XPU, IdType, "CSRIsNonZero", {
     ret = impl::CSRIsNonZero<XPU, IdType>(csr, row, col);
   });
@@ -563,6 +575,12 @@ NDArray CSRIsNonZero(CSRMatrix csr, NDArray row, NDArray col) {
   CHECK_SAME_DTYPE(csr.indices, row);
   CHECK_SAME_DTYPE(csr.indices, col);
   CHECK_SAME_CONTEXT(row, col);
+#ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(csr.indptr, row))
+    csr = ascend::MappedCSR(csr, row->ctx);
+  if (csr.indptr->ctx.device_type == kDGLAscend)
+    return ascend::IsNonZero(csr, row, col);
+#endif
   ATEN_CSR_SWITCH_CUDA_UVA(csr, row, XPU, IdType, "CSRIsNonZero", {
     ret = impl::CSRIsNonZero<XPU, IdType>(csr, row, col);
   });
@@ -571,6 +589,10 @@ NDArray CSRIsNonZero(CSRMatrix csr, NDArray row, NDArray col) {
 
 bool CSRHasDuplicate(CSRMatrix csr) {
   bool ret = false;
+#ifdef DGL_USE_ASCEND
+  if (csr.indptr->ctx.device_type == kDGLAscend)
+    return ascend::HasDuplicate(CSRToCOO(csr, false));
+#endif
   ATEN_CSR_SWITCH_CUDA(csr, XPU, IdType, "CSRHasDuplicate", {
     ret = impl::CSRHasDuplicate<XPU, IdType>(csr);
   });
@@ -599,6 +621,8 @@ NDArray CSRGetRowNNZ(CSRMatrix csr, NDArray row) {
   NDArray ret;
   CHECK_SAME_DTYPE(csr.indices, row);
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(csr.indptr, row))
+    csr = ascend::MappedCSR(csr, row->ctx);
   if (csr.indptr->ctx.device_type == kDGLAscend) {
     ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
       ret = impl::CSRGetRowNNZ<kDGLAscend, IdType>(csr, row);
@@ -652,6 +676,10 @@ NDArray CSRGetRowData(CSRMatrix csr, int64_t row) {
 bool CSRIsSorted(CSRMatrix csr) {
   if (csr.indices->shape[0] <= 1) return true;
   bool ret = false;
+#ifdef DGL_USE_ASCEND
+  if (csr.indptr->ctx.device_type == kDGLAscend)
+    return ascend::IsSorted(CSRToCOO(csr, false)).second;
+#endif
   ATEN_CSR_SWITCH_CUDA(csr, XPU, IdType, "CSRIsSorted", {
     ret = impl::CSRIsSorted<XPU, IdType>(csr);
   });
@@ -664,10 +692,12 @@ NDArray CSRGetData(CSRMatrix csr, NDArray rows, NDArray cols) {
   CHECK_SAME_DTYPE(csr.indices, cols);
   CHECK_SAME_CONTEXT(rows, cols);
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(csr.indptr, rows))
+    csr = ascend::MappedCSR(csr, rows->ctx);
   if (rows->ctx.device_type == kDGLAscend) {
     ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
       ret = impl::CSRGetData<kDGLAscend, IdType, IdType>(
-          csr, rows, cols, true, NDArray(), IdType(0));
+          csr, rows, cols, true, NDArray(), IdType(-1));
     });
   } else
 #endif
@@ -682,6 +712,12 @@ NDArray CSRGetData(CSRMatrix csr, NDArray rows, NDArray cols) {
 template <typename DType>
 NDArray CSRGetData(
     CSRMatrix csr, NDArray rows, NDArray cols, NDArray weights, DType filler) {
+#ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(csr.indptr, rows)) {
+    csr = ascend::MappedCSR(csr, rows->ctx);
+    weights = runtime::AscendMappedArray(weights, rows->ctx);
+  }
+#endif
   NDArray ret;
   CHECK_SAME_DTYPE(csr.indices, rows);
   CHECK_SAME_DTYPE(csr.indices, cols);
@@ -726,28 +762,17 @@ std::vector<NDArray> CSRGetDataAndIndices(
   CHECK_SAME_DTYPE(csr.indices, rows);
   CHECK_SAME_DTYPE(csr.indices, cols);
   CHECK_SAME_CONTEXT(rows, cols);
-  std::vector<NDArray> ret;
+#ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(csr.indptr, rows))
+    csr = ascend::MappedCSR(csr, rows->ctx);
   if (rows->ctx.device_type == kDGLAscend) {
-    DGLContext cpu_ctx{kDGLCPU, 0};
-    auto csr_indptr = csr.indptr.CopyTo(cpu_ctx);
-    auto csr_indices = csr.indices.CopyTo(cpu_ctx);
-    auto csr_data = csr.data.CopyTo(cpu_ctx);
-    auto rows_cpu = rows.CopyTo(cpu_ctx);
-    auto cols_cpu = cols.CopyTo(cpu_ctx);
-    CSRMatrix csr_cpu{csr.num_rows, csr.num_cols,
-                       csr_indptr, csr_indices, csr_data};
-    ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
-      ret = impl::CSRGetDataAndIndices<kDGLCPU, IdType>(
-          csr_cpu, rows_cpu, cols_cpu);
-    });
-    for (auto& arr : ret) {
-      arr = arr.CopyTo(rows->ctx);
-    }
-  } else {
-    ATEN_CSR_SWITCH_CUDA_UVA(csr, rows, XPU, IdType, "CSRGetDataAndIndices", {
-      ret = impl::CSRGetDataAndIndices<XPU, IdType>(csr, rows, cols);
-    });
+    return ascend::GetDataAndIndices(csr.CopyTo(rows->ctx), rows, cols);
   }
+#endif
+  std::vector<NDArray> ret;
+  ATEN_CSR_SWITCH_CUDA_UVA(csr, rows, XPU, IdType, "CSRGetDataAndIndices", {
+    ret = impl::CSRGetDataAndIndices<XPU, IdType>(csr, rows, cols);
+  });
   return ret;
 }
 
@@ -772,30 +797,16 @@ CSRMatrix CSRTranspose(CSRMatrix csr) {
 COOMatrix CSRToCOO(CSRMatrix csr, bool data_as_order) {
   COOMatrix ret;
   if (data_as_order) {
-    if (csr.indptr->ctx.device_type == kDGLAscend) {
-      DGLContext cpu_ctx{kDGLCPU, 0};
-      auto indptr_cpu = csr.indptr.CopyTo(cpu_ctx);
-      auto indices_cpu = csr.indices.CopyTo(cpu_ctx);
-      auto data_cpu = csr.data.CopyTo(cpu_ctx);
-      CSRMatrix csr_cpu{csr.num_rows, csr.num_cols,
-                         indptr_cpu, indices_cpu, data_cpu};
-      ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
-        ret = impl::CSRToCOODataAsOrder<kDGLCPU, IdType>(csr_cpu);
-      });
 #ifdef DGL_USE_ASCEND
-      // Copy the CPU-computed COO back to the Ascend device so the graph
-      // materialized from it keeps the NPU context. CopyTo uses the sync
-      // aclrtMemcpy path, so no extra sync is needed.
-      ret = ret.CopyTo(csr.indptr->ctx);
+    if (csr.indptr->ctx.device_type == kDGLAscend)
+      return ascend::ToOrderedCOO(csr);
 #endif
-    } else {
-      ATEN_XPU_SWITCH_CUDA(
-          csr.indptr->ctx.device_type, XPU, "CSRToCOODataAsOrder", {
-            ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
-              ret = impl::CSRToCOODataAsOrder<XPU, IdType>(csr);
-            });
+    ATEN_XPU_SWITCH_CUDA(
+        csr.indptr->ctx.device_type, XPU, "CSRToCOODataAsOrder", {
+          ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
+            ret = impl::CSRToCOODataAsOrder<XPU, IdType>(csr);
           });
-    }
+        });
   } else {
 #ifdef DGL_USE_ASCEND
     if (csr.indptr->ctx.device_type == kDGLAscend) {
@@ -839,6 +850,8 @@ CSRMatrix CSRSliceRows(CSRMatrix csr, NDArray rows) {
   CHECK_SAME_DTYPE(csr.indices, rows);
   CSRMatrix ret;
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(csr.indptr, rows))
+    csr = ascend::MappedCSR(csr, rows->ctx);
   if (csr.indptr->ctx.device_type == kDGLAscend) {
     ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
       ret = impl::CSRSliceRows<kDGLAscend, IdType>(csr, rows);
@@ -859,6 +872,8 @@ CSRMatrix CSRSliceMatrix(CSRMatrix csr, NDArray rows, NDArray cols) {
   CHECK_SAME_CONTEXT(rows, cols);
   CSRMatrix ret;
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(csr.indptr, rows))
+    csr = ascend::MappedCSR(csr, rows->ctx);
   if (csr.indptr->ctx.device_type == kDGLAscend) {
     ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
       ret = impl::CSRSliceMatrix<kDGLAscend, IdType>(csr, rows, cols);
@@ -875,6 +890,10 @@ CSRMatrix CSRSliceMatrix(CSRMatrix csr, NDArray rows, NDArray cols) {
 
 void CSRSort_(CSRMatrix* csr) {
   if (csr->sorted) return;
+#ifdef DGL_USE_ASCEND
+  if (csr->indptr->ctx.device_type == kDGLAscend)
+    return ascend::SortCSR(csr);
+#endif
   ATEN_CSR_SWITCH_CUDA(
       *csr, XPU, IdType, "CSRSort_", { impl::CSRSort_<XPU, IdType>(csr); });
 }
@@ -887,6 +906,10 @@ std::pair<CSRMatrix, NDArray> CSRSortByTag(
   CHECK_SAME_CONTEXT(csr.indices, tag);
   CHECK_INT(tag, "tag");
   std::pair<CSRMatrix, NDArray> ret;
+#ifdef DGL_USE_ASCEND
+  if (csr.indptr->ctx.device_type == kDGLAscend)
+    return ascend::SortByTag(csr, tag, num_tags);
+#endif
   ATEN_CSR_SWITCH(csr, XPU, IdType, "CSRSortByTag", {
     ATEN_ID_TYPE_SWITCH(tag->dtype, TagType, {
       ret = impl::CSRSortByTag<XPU, IdType, TagType>(csr, tag, num_tags);
@@ -898,6 +921,10 @@ std::pair<CSRMatrix, NDArray> CSRSortByTag(
 CSRMatrix CSRReorder(
     CSRMatrix csr, runtime::NDArray new_row_ids, runtime::NDArray new_col_ids) {
   CSRMatrix ret;
+#ifdef DGL_USE_ASCEND
+  if (csr.indptr->ctx.device_type == kDGLAscend)
+    return COOToCSR(ascend::Reorder(CSRToCOO(csr, false), new_row_ids, new_col_ids));
+#endif
   ATEN_CSR_SWITCH(csr, XPU, IdType, "CSRReorder", {
     ret = impl::CSRReorder<XPU, IdType>(csr, new_row_ids, new_col_ids);
   });
@@ -906,6 +933,10 @@ CSRMatrix CSRReorder(
 
 CSRMatrix CSRRemove(CSRMatrix csr, IdArray entries) {
   CSRMatrix ret;
+#ifdef DGL_USE_ASCEND
+  if (csr.indptr->ctx.device_type == kDGLAscend)
+    return COOToCSR(ascend::Remove(CSRToCOO(csr, false), entries));
+#endif
   ATEN_CSR_SWITCH(csr, XPU, IdType, "CSRRemove", {
     ret = impl::CSRRemove<XPU, IdType>(csr, entries);
   });
@@ -916,6 +947,18 @@ std::pair<COOMatrix, FloatArray> CSRLaborSampling(
     CSRMatrix mat, IdArray rows, int64_t num_samples, FloatArray prob,
     int importance_sampling, IdArray random_seed, float seed2_contribution,
     IdArray NIDs) {
+#ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(mat.indptr, rows)) {
+    mat = ascend::MappedCSR(mat, rows->ctx);
+    prob = runtime::AscendMappedArray(prob, rows->ctx);
+    NIDs = runtime::AscendMappedArray(NIDs, rows->ctx);
+  }
+  if (mat.indptr->ctx.device_type == kDGLAscend) {
+    return ascend::LaborSampling(
+        mat, rows, num_samples, prob, importance_sampling, random_seed,
+        seed2_contribution, NIDs);
+  }
+#endif
   std::pair<COOMatrix, FloatArray> ret;
   ATEN_CSR_SWITCH_CUDA_UVA(mat, rows, XPU, IdType, "CSRLaborSampling", {
     const auto dtype =
@@ -934,6 +977,10 @@ COOMatrix CSRRowWiseSampling(
     bool replace) {
   COOMatrix ret;
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(mat.indptr, rows)) {
+    mat = ascend::MappedCSR(mat, rows->ctx);
+    prob_or_mask = runtime::AscendMappedArray(prob_or_mask, rows->ctx);
+  }
   if (mat.indptr->ctx.device_type == kDGLAscend) {
     if (IsNullArray(prob_or_mask)) {
       ATEN_ID_TYPE_SWITCH(mat.indptr->dtype, IdType, {
@@ -942,10 +989,6 @@ COOMatrix CSRRowWiseSampling(
       });
     } else {
       CHECK_VALID_CONTEXT(prob_or_mask, rows);
-      // The AscendC weighted kernel operates in float32 (double is forbidden
-      // in __aicore__). The launcher normalizes float64 / int8 / uint8
-      // probability or mask to float32 on the host side; the sampling itself
-      // runs natively on the NPU kernel.
       ATEN_ID_TYPE_SWITCH(mat.indptr->dtype, IdType, {
         ret = impl::CSRRowWiseSampling<kDGLAscend, IdType, float>(
             mat, rows, num_samples, prob_or_mask, replace);
@@ -992,19 +1035,21 @@ std::pair<CSRMatrix, IdArray> CSRRowWiseSamplingFused(
     NDArray prob_or_mask, bool replace) {
   std::pair<CSRMatrix, IdArray> ret;
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(mat.indptr, rows)) {
+    mat = ascend::MappedCSR(mat, rows->ctx);
+    prob_or_mask = runtime::AscendMappedArray(prob_or_mask, rows->ctx);
+  }
   if (rows->ctx.device_type == kDGLAscend) {
+    CHECK_SAME_CONTEXT(seed_mapping, rows);
     if (IsNullArray(prob_or_mask)) {
       ret = impl::CSRRowWiseSamplingUniformFused<
           kDGLAscend, IdType, map_seed_nodes>(
           mat, rows, seed_mapping, new_seed_nodes, num_samples, replace);
     } else {
       CHECK_VALID_CONTEXT(prob_or_mask, rows);
-      // Weighted fused sampling has no CUDA reference either; explicit
-      // named gap on NPU (see the fused operator docs in the process
-      // repository). CHECK raises a catchable DGL error; LOG(FATAL)
-      // would abort the process out from under Python.
-      CHECK(false) << "Weighted fused sampling (prob/mask) is not supported "
-                      "on NPU yet";
+      ret = impl::WeightedSamplingFusedAscend<IdType, map_seed_nodes>(
+          mat, rows, seed_mapping, new_seed_nodes, num_samples, prob_or_mask,
+          replace);
     }
   } else
 #endif  // DGL_USE_ASCEND
@@ -1050,6 +1095,18 @@ COOMatrix CSRRowWisePerEtypeSampling(
     bool rowwise_etype_sorted) {
   COOMatrix ret;
   CHECK(prob_or_mask.size() > 0) << "probability or mask array is empty";
+#ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(mat.indptr, rows)) {
+    mat = ascend::MappedCSR(mat, rows->ctx);
+    std::vector<NDArray> weights;
+    for (const auto& prob : prob_or_mask)
+      weights.push_back(runtime::AscendMappedArray(prob, rows->ctx));
+    return ascend::SamplePerEtype(mat, rows, eid2etype_offset, num_samples, weights, replace);
+  }
+  if (mat.indptr->ctx.device_type == kDGLAscend)
+    return ascend::SamplePerEtype(mat, rows, eid2etype_offset, num_samples,
+                                  prob_or_mask, replace);
+#endif
   ATEN_CSR_SWITCH(mat, XPU, IdType, "CSRRowWisePerEtypeSampling", {
     if (std::all_of(prob_or_mask.begin(), prob_or_mask.end(), IsNullArray)) {
       ret = impl::CSRRowWisePerEtypeSamplingUniform<XPU, IdType>(
@@ -1071,11 +1128,12 @@ COOMatrix CSRRowWiseTopk(
     CSRMatrix mat, IdArray rows, int64_t k, NDArray weight, bool ascending) {
   COOMatrix ret;
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(mat.indptr, rows)) {
+    mat = ascend::MappedCSR(mat, rows->ctx);
+    weight = runtime::AscendMappedArray(weight, rows->ctx);
+  }
   if (mat.indptr->ctx.device_type == kDGLAscend) {
     CHECK_VALID_CONTEXT(weight, rows);
-    // The AscendC sort network is float-only; the launcher normalizes
-    // int32/int64/float64 weights to float32 (min-offset shift) before
-    // launching the kernel.
     ATEN_ID_TYPE_SWITCH(mat.indptr->dtype, IdType, {
       ret = impl::CSRRowWiseTopk<kDGLAscend, IdType, float>(
           mat, rows, k, weight, ascending);
@@ -1097,10 +1155,11 @@ COOMatrix CSRRowWiseSamplingBiased(
     FloatArray bias, bool replace) {
   COOMatrix ret;
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(mat.indptr, rows)) {
+    mat = ascend::MappedCSR(mat, rows->ctx);
+    tag_offset = runtime::AscendMappedArray(tag_offset, rows->ctx);
+  }
   if (mat.indptr->ctx.device_type == kDGLAscend) {
-    // The AscendC biased kernel operates in float32 (double is forbidden
-    // in __aicore__). The launcher normalizes float64 bias to float32 on
-    // the host side; the sampling itself runs natively on the NPU kernel.
     ATEN_ID_TYPE_SWITCH(mat.indptr->dtype, IdType, {
       ret = impl::CSRRowWiseSamplingBiased<kDGLAscend, IdType, float>(
           mat, rows, num_samples, tag_offset, bias, replace);
@@ -1123,6 +1182,11 @@ std::pair<IdArray, IdArray> CSRGlobalUniformNegativeSampling(
   CHECK_GT(num_samples, 0) << "Number of samples must be positive";
   CHECK_GT(num_trials, 0) << "Number of sampling trials must be positive";
   std::pair<IdArray, IdArray> result;
+#ifdef DGL_USE_ASCEND
+  if (csr.indptr->ctx.device_type == kDGLAscend)
+    return ascend::NegativeSampling(csr, num_samples, num_trials,
+                                    exclude_self_loops, replace, redundancy);
+#endif
   ATEN_CSR_SWITCH_CUDA(csr, XPU, IdType, "CSRGlobalUniformNegativeSampling", {
     result = impl::CSRGlobalUniformNegativeSampling<XPU, IdType>(
         csr, num_samples, num_trials, exclude_self_loops, replace, redundancy);
@@ -1144,6 +1208,10 @@ CSRMatrix UnionCsr(const std::vector<CSRMatrix>& csrs) {
     CHECK_SAME_DTYPE(csrs[0].indptr, csrs[i].indptr);
   }
 
+#ifdef DGL_USE_ASCEND
+  if (csrs[0].indptr->ctx.device_type == kDGLAscend)
+    return ascend::UnionCSR(csrs);
+#endif
   ATEN_CSR_SWITCH(csrs[0], XPU, IdType, "UnionCsr", {
     ret = impl::UnionCsr<XPU, IdType>(csrs);
   });
@@ -1153,6 +1221,10 @@ CSRMatrix UnionCsr(const std::vector<CSRMatrix>& csrs) {
 std::tuple<CSRMatrix, IdArray, IdArray> CSRToSimple(const CSRMatrix& csr) {
   std::tuple<CSRMatrix, IdArray, IdArray> ret;
 
+#ifdef DGL_USE_ASCEND
+  if (csr.indptr->ctx.device_type == kDGLAscend)
+    return ascend::ToSimple(csr);
+#endif
   CSRMatrix sorted_csr = (CSRIsSorted(csr)) ? csr : CSRSort(csr);
   ATEN_CSR_SWITCH(csr, XPU, IdType, "CSRToSimple", {
     ret = impl::CSRToSimple<XPU, IdType>(sorted_csr);
@@ -1164,6 +1236,10 @@ std::tuple<CSRMatrix, IdArray, IdArray> CSRToSimple(const CSRMatrix& csr) {
 
 bool COOIsNonZero(COOMatrix coo, int64_t row, int64_t col) {
   bool ret = false;
+#ifdef DGL_USE_ASCEND
+  if (coo.row->ctx.device_type == kDGLAscend)
+    return ascend::IsNonZero(COOToCSR(coo), row, col);
+#endif
   ATEN_COO_SWITCH(coo, XPU, IdType, "COOIsNonZero", {
     ret = impl::COOIsNonZero<XPU, IdType>(coo, row, col);
   });
@@ -1172,6 +1248,12 @@ bool COOIsNonZero(COOMatrix coo, int64_t row, int64_t col) {
 
 NDArray COOIsNonZero(COOMatrix coo, NDArray row, NDArray col) {
   NDArray ret;
+#ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(coo.row, row))
+    coo = ascend::MappedCOO(coo, row->ctx);
+  if (coo.row->ctx.device_type == kDGLAscend)
+    return ascend::IsNonZero(COOToCSR(coo), row, col);
+#endif
   ATEN_COO_SWITCH(coo, XPU, IdType, "COOIsNonZero", {
     ret = impl::COOIsNonZero<XPU, IdType>(coo, row, col);
   });
@@ -1180,6 +1262,10 @@ NDArray COOIsNonZero(COOMatrix coo, NDArray row, NDArray col) {
 
 bool COOHasDuplicate(COOMatrix coo) {
   bool ret = false;
+#ifdef DGL_USE_ASCEND
+  if (coo.row->ctx.device_type == kDGLAscend)
+    return ascend::HasDuplicate(coo);
+#endif
   ATEN_COO_SWITCH(coo, XPU, IdType, "COOHasDuplicate", {
     ret = impl::COOHasDuplicate<XPU, IdType>(coo);
   });
@@ -1207,6 +1293,8 @@ int64_t COOGetRowNNZ(COOMatrix coo, int64_t row) {
 NDArray COOGetRowNNZ(COOMatrix coo, NDArray row) {
   NDArray ret;
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(coo.row, row))
+    coo = ascend::MappedCOO(coo, row->ctx);
   if (coo.row->ctx.device_type == kDGLAscend) {
     ATEN_ID_TYPE_SWITCH(coo.row->dtype, IdType, {
       ret = impl::COOGetRowNNZ<kDGLAscend, IdType>(coo, row);
@@ -1236,6 +1324,10 @@ std::pair<NDArray, NDArray> COOGetRowDataAndIndices(
 
 std::vector<NDArray> COOGetDataAndIndices(
     COOMatrix coo, NDArray rows, NDArray cols) {
+#ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(coo.row, rows))
+    coo = ascend::MappedCOO(coo, rows->ctx);
+#endif
   std::vector<NDArray> ret;
   ATEN_XPU_SWITCH_CUDA_ASCEND(
       coo.row->ctx.device_type, XPU, "COOGetDataAndIndices", {
@@ -1247,25 +1339,16 @@ std::vector<NDArray> COOGetDataAndIndices(
 }
 
 NDArray COOGetData(COOMatrix coo, NDArray rows, NDArray cols) {
+#ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(coo.row, rows))
+    coo = ascend::MappedCOO(coo, rows->ctx);
+  if (coo.row->ctx.device_type == kDGLAscend)
+    return ascend::GetData(coo, rows, cols);
+#endif
   NDArray ret;
-  if (coo.row->ctx.device_type == kDGLAscend) {
-    DGLContext cpu_ctx{kDGLCPU, 0};
-    auto coo_row = coo.row.CopyTo(cpu_ctx);
-    auto coo_col = coo.col.CopyTo(cpu_ctx);
-    auto coo_data = coo.data.CopyTo(cpu_ctx);
-    auto rows_cpu = rows.CopyTo(cpu_ctx);
-    auto cols_cpu = cols.CopyTo(cpu_ctx);
-    COOMatrix coo_cpu{coo.num_rows, coo.num_cols,
-                       coo_row, coo_col, coo_data};
-    ATEN_ID_TYPE_SWITCH(coo.row->dtype, IdType, {
-      ret = impl::COOGetData<kDGLCPU, IdType>(coo_cpu, rows_cpu, cols_cpu);
-    });
-    ret = ret.CopyTo(rows->ctx);
-  } else {
-    ATEN_COO_SWITCH(coo, XPU, IdType, "COOGetData", {
-      ret = impl::COOGetData<XPU, IdType>(coo, rows, cols);
-    });
-  }
+  ATEN_COO_SWITCH(coo, XPU, IdType, "COOGetData", {
+    ret = impl::COOGetData<XPU, IdType>(coo, rows, cols);
+  });
   return ret;
 }
 
@@ -1308,6 +1391,8 @@ COOMatrix COOSliceRows(COOMatrix coo, int64_t start, int64_t end) {
 COOMatrix COOSliceRows(COOMatrix coo, NDArray rows) {
   COOMatrix ret;
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(coo.row, rows))
+    coo = ascend::MappedCOO(coo, rows->ctx);
   if (coo.row->ctx.device_type == kDGLAscend) {
     ATEN_ID_TYPE_SWITCH(coo.row->dtype, IdType, {
       ret = impl::COOSliceRows<kDGLAscend, IdType>(coo, rows);
@@ -1326,6 +1411,8 @@ COOMatrix COOSliceRows(COOMatrix coo, NDArray rows) {
 COOMatrix COOSliceMatrix(COOMatrix coo, NDArray rows, NDArray cols) {
   COOMatrix ret;
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(coo.row, rows))
+    coo = ascend::MappedCOO(coo, rows->ctx);
   if (coo.row->ctx.device_type == kDGLAscend) {
     ATEN_ID_TYPE_SWITCH(coo.row->dtype, IdType, {
       ret = impl::COOSliceMatrix<kDGLAscend, IdType>(coo, rows, cols);
@@ -1361,6 +1448,10 @@ void COOSort_(COOMatrix* mat, bool sort_column) {
 std::pair<bool, bool> COOIsSorted(COOMatrix coo) {
   if (coo.row->shape[0] <= 1) return {true, true};
   std::pair<bool, bool> ret;
+#ifdef DGL_USE_ASCEND
+  if (coo.row->ctx.device_type == kDGLAscend)
+    return ascend::IsSorted(coo);
+#endif
   ATEN_COO_SWITCH_CUDA(coo, XPU, IdType, "COOIsSorted", {
     ret = impl::COOIsSorted<XPU, IdType>(coo);
   });
@@ -1370,6 +1461,10 @@ std::pair<bool, bool> COOIsSorted(COOMatrix coo) {
 COOMatrix COOReorder(
     COOMatrix coo, runtime::NDArray new_row_ids, runtime::NDArray new_col_ids) {
   COOMatrix ret;
+#ifdef DGL_USE_ASCEND
+  if (coo.row->ctx.device_type == kDGLAscend)
+    return ascend::Reorder(coo, new_row_ids, new_col_ids);
+#endif
   ATEN_COO_SWITCH(coo, XPU, IdType, "COOReorder", {
     ret = impl::COOReorder<XPU, IdType>(coo, new_row_ids, new_col_ids);
   });
@@ -1378,6 +1473,10 @@ COOMatrix COOReorder(
 
 COOMatrix COORemove(COOMatrix coo, IdArray entries) {
   COOMatrix ret;
+#ifdef DGL_USE_ASCEND
+  if (coo.row->ctx.device_type == kDGLAscend)
+    return ascend::Remove(coo, entries);
+#endif
   ATEN_COO_SWITCH(coo, XPU, IdType, "COORemove", {
     ret = impl::COORemove<XPU, IdType>(coo, entries);
   });
@@ -1388,6 +1487,18 @@ std::pair<COOMatrix, FloatArray> COOLaborSampling(
     COOMatrix mat, IdArray rows, int64_t num_samples, FloatArray prob,
     int importance_sampling, IdArray random_seed, float seed2_contribution,
     IdArray NIDs) {
+#ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(mat.row, rows)) {
+    mat = ascend::MappedCOO(mat, rows->ctx);
+    prob = runtime::AscendMappedArray(prob, rows->ctx);
+    NIDs = runtime::AscendMappedArray(NIDs, rows->ctx);
+  }
+  if (mat.row->ctx.device_type == kDGLAscend) {
+    return ascend::LaborSampling(
+        COOToCSR(mat), rows, num_samples, prob, importance_sampling, random_seed,
+        seed2_contribution, NIDs);
+  }
+#endif
   std::pair<COOMatrix, FloatArray> ret;
   ATEN_COO_SWITCH(mat, XPU, IdType, "COOLaborSampling", {
     const auto dtype =
@@ -1406,11 +1517,16 @@ COOMatrix COORowWiseSampling(
     bool replace) {
   COOMatrix ret;
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(mat.row, rows)) {
+    mat = ascend::MappedCOO(mat, rows->ctx);
+    prob_or_mask = runtime::AscendMappedArray(prob_or_mask, rows->ctx);
+  }
   if (mat.row->ctx.device_type == kDGLAscend) {
-    // Only the uniform path (no probability/mask) has an Ascend
-    // implementation so far; reject the weighted path explicitly.
-    CHECK(IsNullArray(prob_or_mask))
-        << "COO weighted row-wise sampling on Ascend is not supported yet";
+    if (!IsNullArray(prob_or_mask)) {
+      CHECK_SAME_CONTEXT(mat.row, rows);
+      CHECK_SAME_CONTEXT(rows, prob_or_mask);
+      return CSRRowWiseSampling(COOToCSR(mat), rows, num_samples, prob_or_mask, replace);
+    }
     ATEN_ID_TYPE_SWITCH(mat.row->dtype, IdType, {
       ret = impl::COORowWiseSamplingUniform<kDGLAscend, IdType>(
           mat, rows, num_samples, replace);
@@ -1439,6 +1555,18 @@ COOMatrix COORowWisePerEtypeSampling(
     const std::vector<NDArray>& prob_or_mask, bool replace) {
   COOMatrix ret;
   CHECK(prob_or_mask.size() > 0) << "probability or mask array is empty";
+#ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(mat.row, rows)) {
+    mat = ascend::MappedCOO(mat, rows->ctx);
+    std::vector<NDArray> weights;
+    for (const auto& prob : prob_or_mask)
+      weights.push_back(runtime::AscendMappedArray(prob, rows->ctx));
+    return ascend::SamplePerEtype(COOToCSR(mat), rows, eid2etype_offset, num_samples, weights, replace);
+  }
+  if (mat.row->ctx.device_type == kDGLAscend)
+    return ascend::SamplePerEtype(COOToCSR(mat), rows, eid2etype_offset, num_samples,
+                                  prob_or_mask, replace);
+#endif
   ATEN_COO_SWITCH(mat, XPU, IdType, "COORowWisePerEtypeSampling", {
     if (std::all_of(prob_or_mask.begin(), prob_or_mask.end(), IsNullArray)) {
       ret = impl::COORowWisePerEtypeSamplingUniform<XPU, IdType>(
@@ -1459,11 +1587,12 @@ COOMatrix COORowWiseTopk(
     COOMatrix mat, IdArray rows, int64_t k, FloatArray weight, bool ascending) {
   COOMatrix ret;
 #ifdef DGL_USE_ASCEND
+  if (ascend::HostQuery(mat.row, rows)) {
+    mat = ascend::MappedCOO(mat, rows->ctx);
+    weight = runtime::AscendMappedArray(weight, rows->ctx);
+  }
   if (mat.row->ctx.device_type == kDGLAscend) {
     CHECK_VALID_CONTEXT(weight, rows);
-    // Assembly route (ADR-0001 pattern): the Ascend launcher converts the
-    // full graph to CSR and runs the native CSR topk kernel; the weight
-    // dtype normalization to f32 happens inside that kernel's launcher.
     ATEN_ID_TYPE_SWITCH(mat.row->dtype, IdType, {
       ret = impl::COORowWiseTopk<kDGLAscend, IdType, float>(
           mat, rows, k, weight, ascending);
@@ -1482,6 +1611,10 @@ COOMatrix COORowWiseTopk(
 
 std::pair<COOMatrix, IdArray> COOCoalesce(COOMatrix coo) {
   std::pair<COOMatrix, IdArray> ret;
+#ifdef DGL_USE_ASCEND
+  if (coo.row->ctx.device_type == kDGLAscend)
+    return ascend::Coalesce(coo);
+#endif
   ATEN_COO_SWITCH(coo, XPU, IdType, "COOCoalesce", {
     ret = impl::COOCoalesce<XPU, IdType>(coo);
   });
@@ -1490,23 +1623,10 @@ std::pair<COOMatrix, IdArray> COOCoalesce(COOMatrix coo) {
 
 COOMatrix DisjointUnionCoo(const std::vector<COOMatrix>& coos) {
   COOMatrix ret;
-  if (coos[0].row->ctx.device_type == kDGLAscend) {
-    // Ascend backend: compute on CPU then copy the COO result back to the
-    // Ascend device. DisjointUnionCoo has no native Ascend kernel yet.
-    // TODO(Ascend): implement a native DisjointUnionCoo NPU kernel and drop
-    // this CPU fallback once available.
-    DGLContext cpu_ctx{kDGLCPU, 0};
-    std::vector<COOMatrix> coos_cpu;
-    coos_cpu.reserve(coos.size());
-    for (size_t i = 0; i < coos.size(); ++i) {
-      coos_cpu.push_back(coos[i].CopyTo(cpu_ctx));
-    }
-    ATEN_ID_TYPE_SWITCH(coos_cpu[0].row->dtype, IdType, {
-      ret = impl::DisjointUnionCoo<kDGLCPU, IdType>(coos_cpu);
-      ret = ret.CopyTo(coos[0].row->ctx);
-    });
-    return ret;
-  }
+#ifdef DGL_USE_ASCEND
+  if (coos[0].row->ctx.device_type == kDGLAscend)
+    return ascend::DisjointUnion(coos);
+#endif
   ATEN_XPU_SWITCH_CUDA(coos[0].row->ctx.device_type, XPU, "DisjointUnionCoo", {
     ATEN_ID_TYPE_SWITCH(coos[0].row->dtype, IdType, {
       ret = impl::DisjointUnionCoo<XPU, IdType>(coos);
@@ -1517,6 +1637,10 @@ COOMatrix DisjointUnionCoo(const std::vector<COOMatrix>& coos) {
 
 COOMatrix COOLineGraph(const COOMatrix& coo, bool backtracking) {
   COOMatrix ret;
+#ifdef DGL_USE_ASCEND
+  if (coo.row->ctx.device_type == kDGLAscend)
+    return ascend::LineGraph(coo, backtracking);
+#endif
   ATEN_COO_SWITCH(coo, XPU, IdType, "COOLineGraph", {
     ret = impl::COOLineGraph<XPU, IdType>(coo, backtracking);
   });
@@ -1658,6 +1782,14 @@ Frontiers TopologicalNodesFrontiers(const CSRMatrix& csr) {
   Frontiers ret;
   CHECK_EQ(csr.num_rows, csr.num_cols)
       << "Graph traversal can only work on square-shaped CSR.";
+#ifdef DGL_USE_ASCEND
+  if (csr.indptr->ctx.device_type == kDGLAscend) {
+    ATEN_ID_TYPE_SWITCH(csr.indices->dtype, IdType, {
+      ret = impl::TopologicalNodesFrontiers<kDGLAscend, IdType>(csr);
+    });
+    return ret;
+  }
+#endif
   ATEN_XPU_SWITCH(
       csr.indptr->ctx.device_type, XPU, "TopologicalNodesFrontiers", {
         ATEN_ID_TYPE_SWITCH(csr.indices->dtype, IdType, {
@@ -1675,6 +1807,14 @@ Frontiers DGLDFSEdges(const CSRMatrix& csr, IdArray source) {
       << "Graph and source should in the same dtype";
   CHECK_EQ(csr.num_rows, csr.num_cols)
       << "Graph traversal can only work on square-shaped CSR.";
+#ifdef DGL_USE_ASCEND
+  if (source->ctx.device_type == kDGLAscend) {
+    ATEN_ID_TYPE_SWITCH(csr.indices->dtype, IdType, {
+      ret = impl::DGLDFSEdges<kDGLAscend, IdType>(csr, source);
+    });
+    return ret;
+  }
+#endif
   ATEN_XPU_SWITCH(source->ctx.device_type, XPU, "DGLDFSEdges", {
     ATEN_ID_TYPE_SWITCH(source->dtype, IdType, {
       ret = impl::DGLDFSEdges<XPU, IdType>(csr, source);
@@ -1693,6 +1833,15 @@ Frontiers DGLDFSLabeledEdges(
       << "Graph and source should in the same dtype";
   CHECK_EQ(csr.num_rows, csr.num_cols)
       << "Graph traversal can only work on square-shaped CSR.";
+#ifdef DGL_USE_ASCEND
+  if (source->ctx.device_type == kDGLAscend) {
+    ATEN_ID_TYPE_SWITCH(csr.indices->dtype, IdType, {
+      ret = impl::DGLDFSLabeledEdges<kDGLAscend, IdType>(
+          csr, source, has_reverse_edge, has_nontree_edge, return_labels);
+    });
+    return ret;
+  }
+#endif
   ATEN_XPU_SWITCH(source->ctx.device_type, XPU, "DGLDFSLabeledEdges", {
     ATEN_ID_TYPE_SWITCH(source->dtype, IdType, {
       ret = impl::DGLDFSLabeledEdges<XPU, IdType>(
@@ -1707,9 +1856,9 @@ void CSRSpMM(
     NDArray ufeat, NDArray efeat, NDArray out, std::vector<NDArray> out_aux) {
   const auto& bcast = CalcBcastOff(op, ufeat, efeat);
 
-  ATEN_XPU_SWITCH_CUDA(csr.indptr->ctx.device_type, XPU, "SpMM", {
+  ATEN_XPU_SWITCH_CUDA_ASCEND(csr.indptr->ctx.device_type, XPU, "SpMM", {
     ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(out->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(out->dtype, Dtype, XPU, "Feature data", {
         SpMMCsr<XPU, IdType, Dtype>(
             op, reduce, bcast, csr, ufeat, efeat, out, out_aux);
       });
@@ -1731,7 +1880,7 @@ void CSRSDDMM(
 
   ATEN_XPU_SWITCH_CUDA_ASCEND(csr.indptr->ctx.device_type, XPU, "SDDMM", {
     ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(out->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(out->dtype, Dtype, XPU, "Feature data", {
         SDDMMCsr<XPU, IdType, Dtype>(
             op, bcast, csr, ufeat, efeat, out, lhs_target, rhs_target);
       });
@@ -1751,9 +1900,9 @@ void COOSpMM(
     NDArray ufeat, NDArray efeat, NDArray out, std::vector<NDArray> out_aux) {
   const auto& bcast = CalcBcastOff(op, ufeat, efeat);
 
-  ATEN_XPU_SWITCH_CUDA(coo.row->ctx.device_type, XPU, "SpMM", {
+  ATEN_XPU_SWITCH_CUDA_ASCEND(coo.row->ctx.device_type, XPU, "SpMM", {
     ATEN_ID_TYPE_SWITCH(coo.row->dtype, IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(out->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(out->dtype, Dtype, XPU, "Feature data", {
         SpMMCoo<XPU, IdType, Dtype>(
             op, reduce, bcast, coo, ufeat, efeat, out, out_aux);
       });
@@ -1775,7 +1924,7 @@ void COOSDDMM(
 
   ATEN_XPU_SWITCH_CUDA_ASCEND(coo.row->ctx.device_type, XPU, "SDDMM", {
     ATEN_ID_TYPE_SWITCH(coo.row->dtype, IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(out->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(out->dtype, Dtype, XPU, "Feature data", {
         SDDMMCoo<XPU, IdType, Dtype>(
             op, bcast, coo, ufeat, efeat, out, lhs_target, rhs_target);
       });

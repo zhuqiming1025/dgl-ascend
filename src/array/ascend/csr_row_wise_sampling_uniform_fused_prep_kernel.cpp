@@ -31,10 +31,7 @@ using namespace AscendC;
 
 namespace {
 
-// Degrees staged per GM read. Sized so that, together with the
-// double-buffered pick queue below, the kernel stays within the AIV UB
-// budget for the int64 degree instantiation (2 deg windows + 2 pick
-// windows + the two block tables).
+// Degrees and the 16-bit reduction limbs fit in a single AIV UB.
 constexpr uint32_t kPrepWindow = 4096;
 
 }  // namespace
@@ -60,158 +57,129 @@ class KernelFusedPrep {
     picks_gm_.SetGlobalBuffer((__gm__ uint32_t*)picks, num_rows_);
     row_split_gm_.SetGlobalBuffer((__gm__ uint32_t*)row_split, block_dim_ + 1);
     out_starts_gm_.SetGlobalBuffer(
-        (__gm__ uint32_t*)out_starts, block_dim_ + 1);
+        (__gm__ uint32_t*)out_starts, block_dim_ + 2);
 
-    pipe->InitBuffer(win_buf_, 2, kPrepWindow * sizeof(DegT));
-    pipe->InitBuffer(pick_q_, 2, kPrepWindow * sizeof(uint32_t));
+    pipe->InitBuffer(degreeBuf_, kPrepWindow * sizeof(DegT));
+    pipe->InitBuffer(pickBuf_, kPrepWindow * sizeof(uint32_t));
+    pipe->InitBuffer(sumBuf_, 2 * kPrepWindow * sizeof(uint32_t));
     pipe->InitBuffer(split_buf_, (kMaxBlocks + 1) * sizeof(uint32_t));
-    pipe->InitBuffer(starts_buf_, (kMaxBlocks + 1) * sizeof(uint32_t));
+    pipe->InitBuffer(starts_buf_, (kMaxBlocks + 2) * sizeof(uint32_t));
   }
 
   __aicore__ inline void Process() {
-    // Pass over the degrees in windows: compute picks, stage them for a
-    // batched write, and track the running prefix. row_split/out_starts
-    // are small (< 42 entries) and written once at the end through the
-    // MTE path (multi-word GM scalar stores are banned family-wide).
-    LocalTensor<uint32_t> split_local = split_buf_.Get<uint32_t>();
-
-    uint64_t prefix = 0;     // running pick total
-    uint32_t next_part = 1;  // next boundary index to resolve
-    uint32_t split_idx = 0;  // rows consumed by resolved boundaries
-    split_local.SetValue(0, 0);
-
-    uint32_t row = 0;
-    while (row < num_rows_) {
-      const uint32_t avail = num_rows_ - row;
-      const uint32_t count = avail < kPrepWindow ? avail : kPrepWindow;
-      const uint32_t copy_bytes = count * sizeof(DegT);
-      DataCopyExtParams cp{1, copy_bytes, 0, 0, 0};
-      DataCopyPadExtParams<DegT> pad{false, 0, 0, 0};
-      LocalTensor<DegT> deg_win = win_buf_.AllocTensor<DegT>();
-      DataCopyPad(deg_win, deg_gm_[row], cp, pad);
-      win_buf_.EnQue(deg_win);
-      deg_win = win_buf_.DeQue<DegT>();
-
-      LocalTensor<uint32_t> pick_win = pick_q_.AllocTensor<uint32_t>();
-      for (uint32_t j = 0; j < count; ++j) {
-        pick_win.SetValue(j, PickOf(deg_win.GetValue(j)));
-      }
-
-      // Boundaries resolve in the second pass below (targets need the
-      // final total); this loop is a pure scan.
-
-      // Consume pick_win on the vector side while the buffer is still
-      // V-owned: the running prefix must be accumulated before the
-      // buffer is handed to MTE3.
-      for (uint32_t j = 0; j < count; ++j) {
-        prefix += pick_win.GetValue(j);
-      }
-      // Batched picks write (MTE path for cross-block consistency).
-      // Staged through the VECOUT queue (same idiom as CopyOutStaged in
-      // the sampling kernel): the EnQue/DeQue pair orders the V-side
-      // SetValue stores before the MTE-side read, and the depth-2 pool
-      // hands out a different buffer each window, so a still-in-flight
-      // copy from the previous window is never overwritten (DataCopyPad
-      // is asynchronous).
-      pick_q_.EnQue(pick_win);
-      LocalTensor<uint32_t> ready = pick_q_.DeQue<uint32_t>();
-      {
-        const uint32_t write_bytes = count * sizeof(uint32_t);
-        DataCopyExtParams wcp{1, write_bytes, 0, 0, 0};
-        DataCopyPad(picks_gm_[row], ready, wcp);
-      }
-      pick_q_.FreeTensor(ready);
-      row += count;
-      win_buf_.FreeTensor(deg_win);
+    auto picks = pickBuf_.Get<uint32_t>();
+    auto split = split_buf_.Get<uint32_t>();
+    auto starts = starts_buf_.Get<uint32_t>();
+    uint64_t total = 0;
+    for (uint64_t row = 0; row < num_rows_; row += kPrepWindow) {
+      const uint32_t n = TileCount(row);
+      LoadPicks(row, n);
+      total += TileSum(n);
+      DataCopyPad(picks_gm_[row], picks, DataCopyExtParams{
+          1, static_cast<uint32_t>(n * sizeof(uint32_t)), 0, 0, 0});
+      PipeBarrier<PIPE_ALL>();
     }
 
-    // Boundary resolution needs targets = total*part/block_dim, which
-    // needs the full prefix. The pick count is a pure function of the
-    // degree, so this pass recomputes it from deg_gm_ instead of reading
-    // back the picks_gm_ image the MTE3 copies above just started
-    // writing: a scalar GM read of an in-flight MTE3 target has no
-    // inter-pipe ordering guarantee (PipeBarrier<PIPE_MTE3> orders the
-    // MTE3 pipe against itself, not the scalar unit against it), and the
-    // read-back was observed returning stale words — zero tails that
-    // collapsed out_starts, wrong boundaries that overlapped row ranges.
-    const uint32_t total = static_cast<uint32_t>(prefix);
-    uint32_t boundary = 0;  // candidate row index
-    uint64_t run2 = 0;      // second-pass prefix
-    uint32_t part = 1;
-    uint32_t resolved = 1;  // entries filled in split_local (incl. [0])
-    split_local.SetValue(0, 0);
-    while (boundary < num_rows_ && part < block_dim_) {
-      const uint32_t target = static_cast<uint32_t>(
-          (static_cast<uint64_t>(total) * part) / block_dim_);
-      if (total == 0) {
-        // Degenerate: equal row splits (matches the host's zero-weight
-        // fallback).
-        for (; part < block_dim_; ++part, ++resolved) {
-          split_local.SetValue(
-              resolved,
-              static_cast<uint32_t>(
-                  (static_cast<uint64_t>(part) * num_rows_) / block_dim_));
+    split.SetValue(0, 0);
+    starts.SetValue(0, 0);
+    if (total == 0 || total > UINT32_MAX) {
+      // A zero total partitions evenly by rows. The host rejects overflow
+      // from the high word below before it consumes either table.
+      for (uint32_t b = 1; b < block_dim_; ++b) {
+        split.SetValue(b, static_cast<uint64_t>(num_rows_) * b / block_dim_);
+        starts.SetValue(b, 0);
+      }
+    } else {
+      uint64_t prefix = 0;
+      uint32_t b = 1;
+      for (uint64_t row = 0; row < num_rows_ && b < block_dim_; row += kPrepWindow) {
+        const uint32_t n = TileCount(row);
+        LoadPicks(row, n);
+        const uint64_t end = prefix + TileSum(n);
+        uint32_t consumed = 0;
+        // Inspect individual counts only in tiles containing a split. Equal
+        // thresholds can produce several empty rank-local row intervals.
+        while (b < block_dim_) {
+          const uint64_t target = total * b / block_dim_;
+          if (target > end) break;
+          while (prefix < target) prefix += picks.GetValue(consumed++);
+          split.SetValue(b, row + consumed);
+          starts.SetValue(b++, prefix);
         }
-        break;
-      }
-      if (run2 < target) {
-        // advance one row at a time until the prefix reaches the target
-        run2 += PickOf(static_cast<uint32_t>(deg_gm_.GetValue(boundary)));
-        ++boundary;
-      } else {
-        // boundary is the first index with prefix >= target
-        split_local.SetValue(resolved, boundary);
-        ++resolved;
-        ++part;
+        prefix = end;
       }
     }
-    for (; resolved <= block_dim_; ++resolved) {
-      split_local.SetValue(resolved, num_rows_);
-    }
-    // Guard monotonicity against ties (mirrors the host path).
-    for (uint32_t i = 1; i <= block_dim_; ++i) {
-      const uint32_t prev = split_local.GetValue(i - 1);
-      const uint32_t cur = split_local.GetValue(i);
-      if (cur < prev) split_local.SetValue(i, prev);
-    }
-
-    // out_starts[b] = prefix at row_split[b]; one more scan building
-    // both tables' final GM images through the MTE path.
-    LocalTensor<uint32_t> starts_local = starts_buf_.Get<uint32_t>();
-    uint64_t run3 = 0;
-    uint32_t sb = 0;  // index into split_local
-    uint32_t next_split = split_local.GetValue(0);
-    for (uint32_t i = 0; i <= num_rows_; ++i) {
-      while (sb < block_dim_ && i == next_split) {
-        starts_local.SetValue(sb, static_cast<uint32_t>(run3));
-        ++sb;
-        next_split = split_local.GetValue(sb);
-      }
-      if (i < num_rows_) {
-        run3 += PickOf(static_cast<uint32_t>(deg_gm_.GetValue(i)));
-      }
-    }
-    starts_local.SetValue(block_dim_, static_cast<uint32_t>(run3));
-
-    {
-      const uint32_t bytes = (block_dim_ + 1) * sizeof(uint32_t);
-      DataCopyExtParams cp1{1, bytes, 0, 0, 0};
-      (void)cp1;
-      DataCopyPad(row_split_gm_[0], split_local, cp1);
-      DataCopyExtParams cp2{1, bytes, 0, 0, 0};
-      DataCopyPad(out_starts_gm_[0], starts_local, cp2);
-    }
+    split.SetValue(block_dim_, num_rows_);
+    starts.SetValue(block_dim_, static_cast<uint32_t>(total));
+    starts.SetValue(block_dim_ + 1, static_cast<uint32_t>(total >> 32));
+    SetFlag<HardEvent::S_MTE3>(0);
+    WaitFlag<HardEvent::S_MTE3>(0);
+    DataCopyPad(row_split_gm_, split, DataCopyExtParams{
+        1, static_cast<uint32_t>((block_dim_ + 1) * sizeof(uint32_t)), 0, 0, 0});
+    DataCopyPad(out_starts_gm_, starts, DataCopyExtParams{
+        1, static_cast<uint32_t>((block_dim_ + 2) * sizeof(uint32_t)), 0, 0, 0});
   }
 
  private:
-  // Pick count for one row, a pure function of its degree. The staging
-  // pass and both scans below recompute it from the same degree word,
-  // so every consumer sees bit-identical values without ever reading
-  // back the picks_gm_ image while its MTE3 copy is in flight.
-  __aicore__ inline uint32_t PickOf(uint32_t d) const {
-    if (select_all_) return d;
-    if (replace_) return d == 0 ? 0u : fanout_;
-    return d < fanout_ ? d : fanout_;
+  __aicore__ inline uint32_t TileCount(uint64_t row) {
+    return num_rows_ - row < kPrepWindow ? static_cast<uint32_t>(num_rows_ - row) : kPrepWindow;
+  }
+
+  __aicore__ inline void LoadPicks(uint64_t row, uint32_t n) {
+    auto deg = degreeBuf_.Get<DegT>();
+    auto picks = pickBuf_.Get<int32_t>();
+    DataCopyPad(deg, deg_gm_[row], DataCopyExtParams{
+        1, static_cast<uint32_t>(n * sizeof(DegT)), 0, 0, 0},
+        DataCopyPadExtParams<DegT>{false, 0, 0, 0});
+    SetFlag<HardEvent::MTE2_V>(0);
+    WaitFlag<HardEvent::MTE2_V>(0);
+    if constexpr (sizeof(DegT) == 4) {
+      Adds(picks, deg.template ReinterpretCast<int32_t>(), int32_t{0}, n);
+    } else {
+      uint64_t actual = 0;
+      GatherMask(picks, deg.template ReinterpretCast<int32_t>(), uint8_t{1}, false, 0,
+                 GatherMaskParams{1, static_cast<uint16_t>((n + 31) / 32), 8, 0}, actual);
+    }
+    PipeBarrier<PIPE_V>();
+    if (!select_all_) {
+      // Bias unsigned degree/fanout comparisons into signed int32 order.
+      const uint32_t limit = replace_ ? 1 : fanout_;
+      Adds(picks, picks, int32_t{INT32_MIN}, n);
+      PipeBarrier<PIPE_V>();
+      Mins(picks, picks, static_cast<int32_t>(limit ^ 0x80000000u), n);
+      PipeBarrier<PIPE_V>();
+      Adds(picks, picks, int32_t{INT32_MIN}, n);
+      PipeBarrier<PIPE_V>();
+      if (replace_) Muls(picks, picks, static_cast<int32_t>(fanout_), n);
+      PipeBarrier<PIPE_V>();
+    }
+  }
+
+  __aicore__ inline uint64_t TileSum(uint32_t n) {
+    // Sum the low/high 16-bit limbs independently: 4096 * 65535 fits in
+    // int32, including when the true output size needs the overflow word.
+    auto picks = pickBuf_.Get<uint32_t>();
+    auto lo = sumBuf_.Get<uint32_t>(), hi = lo[kPrepWindow];
+    uint32_t width = 8;
+    while (width < n) width *= 2;
+    Duplicate(lo, uint32_t{0}, width);
+    Duplicate(hi, uint32_t{0}, width);
+    PipeBarrier<PIPE_V>();
+    ShiftLeft(lo, picks, uint32_t{16}, n);
+    ShiftRight(hi, picks, uint32_t{16}, n);
+    PipeBarrier<PIPE_V>();
+    ShiftRight(lo, lo, uint32_t{16}, n);
+    auto l = lo.template ReinterpretCast<int32_t>(), h = hi.template ReinterpretCast<int32_t>();
+    for (uint32_t half = width / 2; half >= 8; half /= 2) {
+      PipeBarrier<PIPE_V>();
+      Add(l, l, l[half], half);
+      Add(h, h, h[half], half);
+    }
+    SetFlag<HardEvent::V_S>(0);
+    WaitFlag<HardEvent::V_S>(0);
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < 8; ++i) sum += lo.GetValue(i) + (uint64_t{hi.GetValue(i)} << 16);
+    return sum;
   }
 
   // row_split capacity guard, shared with the host launcher (which
@@ -224,8 +192,7 @@ class KernelFusedPrep {
   GlobalTensor<uint32_t> picks_gm_, row_split_gm_, out_starts_gm_;
   uint32_t num_rows_ = 0, fanout_ = 0, replace_ = 0, select_all_ = 0,
            block_dim_ = 0;
-  TQue<TPosition::VECIN, 2> win_buf_;
-  TQue<TPosition::VECOUT, 2> pick_q_;
+  TBuf<TPosition::VECCALC> degreeBuf_, pickBuf_, sumBuf_;
   TBuf<TPosition::VECCALC> split_buf_, starts_buf_;
 };
 

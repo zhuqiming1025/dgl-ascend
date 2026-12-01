@@ -33,7 +33,7 @@ DGL_REGISTER_GLOBAL("transform._CAPI_DGLKNN")
           data_points->ctx, {data_offsets, query_points, query_offsets, result},
           {"data_offsets", "query_points", "query_offsets", "result"});
 
-      ATEN_XPU_SWITCH_CUDA(data_points->ctx.device_type, XPU, "KNN", {
+      ATEN_XPU_SWITCH_CUDA_ASCEND(data_points->ctx.device_type, XPU, "KNN", {
         ATEN_FLOAT_TYPE_SWITCH(data_points->dtype, FloatType, "data_points", {
           ATEN_ID_TYPE_SWITCH(result->dtype, IdType, {
             KNN<XPU, FloatType, IdType>(
@@ -60,7 +60,7 @@ DGL_REGISTER_GLOBAL("transform._CAPI_DGLNNDescent")
           points->ctx, {points, offsets, result},
           {"points", "offsets", "result"});
 
-      ATEN_XPU_SWITCH_CUDA(points->ctx.device_type, XPU, "NNDescent", {
+      ATEN_XPU_SWITCH_CUDA_ASCEND(points->ctx.device_type, XPU, "NNDescent", {
         ATEN_FLOAT_TYPE_SWITCH(points->dtype, FloatType, "points", {
           ATEN_ID_TYPE_SWITCH(result->dtype, IdType, {
             NNDescent<XPU, FloatType, IdType>(

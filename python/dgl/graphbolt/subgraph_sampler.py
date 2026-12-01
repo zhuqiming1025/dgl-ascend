@@ -241,6 +241,9 @@ class SubgraphSampler(MiniBatchTransformer):
                 torch.arange(i, world_size * num_ntypes, num_ntypes)
             ] = offsets.diff()
         delattr(minibatch, "_seeds_offsets")
+        seed = next(iter(seeds.values()))
+        if seed.device.type == "npu":
+            counts_sent = counts_sent.to(seed.device)
         counts_received = torch.empty_like(counts_sent)
         minibatch._counts_future = all_to_all(
             counts_received.split(num_ntypes),

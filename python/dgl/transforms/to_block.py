@@ -208,6 +208,7 @@ def to_block(g, dst_nodes=None, include_dst_in_src=True, src_nodes=None):
                 "Graph has more than one node type; please specify a dict for src_nodes."
             )
         src_nodes = {g.ntypes[0]: src_nodes}
+    if src_nodes is not None:
         src_node_ids = [
             F.copy_to(
                 F.tensor(src_nodes.get(ntype, []), dtype=g.idtype),

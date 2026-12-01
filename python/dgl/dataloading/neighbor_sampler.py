@@ -155,21 +155,12 @@ class NeighborSampler(BlockSampler):
         # sample_neighbors_fused function requires multithreading to be more efficient
         # than sample_neighbors
         if self.fused and get_num_threads() > 1:
-            # CPU and NPU graphs take the fused path (the aten kernel runs
-            # natively on NPU; host-side steps round-trip small arrays).
-            supported = F.device_type(g.device) in ("cpu", "npu")
-            if isinstance(seed_nodes, dict):
-                for ntype in list(seed_nodes.keys()):
-                    if not supported:
-                        break
-                    supported = supported and F.device_type(
-                        seed_nodes[ntype].device
-                    ) in ("cpu", "npu")
-            else:
-                supported = supported and F.device_type(seed_nodes.device) in (
-                    "cpu",
-                    "npu",
-                )
+            # The fused implementation uses a graph-local node mapping. UVA
+            # seeds use the sampled-frontier path below on their own device.
+            seeds = seed_nodes.values() if isinstance(seed_nodes, dict) else (seed_nodes,)
+            supported = F.device_type(g.device) in ("cpu", "npu") and all(
+                F.context(ids) == g.device for ids in seeds
+            )
             if supported and isinstance(g, DGLGraph) and F.backend_name == "pytorch":
                 if self.g != g:
                     self.mapping = {}
@@ -186,8 +177,14 @@ class NeighborSampler(BlockSampler):
                     )
                     # The fused block emits host-side NID; move it back to
                     # the graph device so the next layer's seeds match.
-                    seed_nodes = F.copy_to(
-                        block.srcdata[NID], F.context(seed_nodes))
+                    seed_nodes = block.srcdata[NID]
+                    if isinstance(seed_nodes, dict):
+                        seed_nodes = {
+                            ntype: F.copy_to(ids, g.device)
+                            for ntype, ids in seed_nodes.items()
+                        }
+                    else:
+                        seed_nodes = F.copy_to(seed_nodes, g.device)
                     blocks.insert(0, block)
                 return seed_nodes, output_nodes, blocks
 

@@ -4,7 +4,7 @@
  * @brief Multi-core AIV kernels for COO -> CSR conversion (counting sort).
  *
  * Two independent kernel launches with no inter-core synchronization
- * (ADR-0005); the host runs the indptr exclusive scan between them:
+ * (ADR-0005); a device prefix scan constructs indptr between them:
  *
  *   Pass 1 (coo_to_csr_count_*): each block owns a disjoint row range
  *     [row_split[b], row_split[b+1]). It streams the row[] edge array
@@ -42,6 +42,7 @@
 
 #include "coo2csr_tiling.h"
 #include "kernel_operator.h"
+#include "sparse_output_buffer.h"
 
 using namespace AscendC;
 
@@ -93,7 +94,9 @@ class KernelCooToCsrCount {
     pipe->InitBuffer(
         reduce_buf_, kCacheLineBytes);  // one aligned line for min/max
     hist_ = hist_buf_.Get<uint32_t>();
-    for (uint32_t r = 0; r < row_end_ - row_begin_; ++r) hist_.SetValue(r, 0);
+    Duplicate(hist_, uint32_t{0}, row_end_ - row_begin_);
+    SetFlag<HardEvent::V_S>(0);
+    WaitFlag<HardEvent::V_S>(0);
     min_ = row_end_;
     max_ = row_begin_;
     initialized_ = true;
@@ -324,6 +327,139 @@ class KernelCooToCsrScatter {
   bool initialized_ = false;
 };
 
+// Split by contiguous input positions. Earlier blocks precede later blocks
+// inside every bin, so equal row IDs retain their original edge order.
+__aicore__ inline int64_t SplitAt(int64_t length, uint32_t block) {
+  const int64_t blocks = GetBlockNum();
+  return (length / blocks) * block +
+         (block < length % blocks ? block : length % blocks);
+}
+
+template <typename T>
+__aicore__ inline void StoreTile(__gm__ T* dst, LocalTensor<T> tile, uint32_t count) {
+  GlobalTensor<T> gm;
+  gm.SetGlobalBuffer(dst);
+  SetFlag<HardEvent::S_MTE3>(0);
+  WaitFlag<HardEvent::S_MTE3>(0);
+  DataCopyPad(gm, tile, DataCopyExtParams{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0});
+  SetFlag<HardEvent::MTE3_S>(0);
+  WaitFlag<HardEvent::MTE3_S>(0);
+}
+
+template <typename Id>
+__aicore__ inline void RadixPass(
+    const __gm__ Id* row, const __gm__ Id* order, __gm__ Id* sorted,
+    __gm__ int64_t* hist, int64_t nnz, uint32_t shift, bool scatter) {
+  constexpr uint32_t bins = kCooRadixBins;
+  constexpr uint32_t tile = 64;
+  const uint32_t block = GetBlockIdx();
+  const int64_t begin = SplitAt(nnz, block), end = SplitAt(nnz, block + 1);
+  TPipe pipe;
+  TBuf<TPosition::VECCALC> offsetsBuf, sizesBuf, stageBuf;
+  pipe.InitBuffer(offsetsBuf, bins * sizeof(int64_t));
+  auto offsets = offsetsBuf.Get<int64_t>();
+  if (!scatter) {
+    Duplicate(offsets.ReinterpretCast<int32_t>(), int32_t{0}, 2 * bins);
+    SetFlag<HardEvent::V_S>(0);
+    WaitFlag<HardEvent::V_S>(0);
+    for (int64_t i = begin; i < end; ++i) {
+      const Id eid = order ? order[i] : static_cast<Id>(i);
+      const uint32_t b = (static_cast<uint64_t>(row[eid]) >> shift) & (bins - 1);
+      offsets.SetValue(b, offsets.GetValue(b) + 1);
+    }
+    StoreTile(hist + block * bins, offsets, bins);
+    return;
+  }
+
+  pipe.InitBuffer(sizesBuf, bins * sizeof(uint32_t));
+  pipe.InitBuffer(stageBuf, bins * tile * sizeof(Id));
+  auto sizes = sizesBuf.Get<uint32_t>();
+  auto stage = stageBuf.Get<Id>();
+  Duplicate(sizes, uint32_t{0}, bins);
+  SetFlag<HardEvent::V_S>(0);
+  WaitFlag<HardEvent::V_S>(0);
+  int64_t total = 0;
+  for (uint32_t b = 0; b < bins; ++b) {
+    for (uint32_t c = 0; c < GetBlockNum(); ++c) {
+      if (c == block) offsets.SetValue(b, total);
+      total += hist[c * bins + b];
+    }
+  }
+  for (int64_t i = begin; i < end; ++i) {
+    const Id eid = order ? order[i] : static_cast<Id>(i);
+    const uint32_t b = (static_cast<uint64_t>(row[eid]) >> shift) & (bins - 1);
+    const uint32_t used = sizes.GetValue(b) + 1;
+    stage.SetValue(b * tile + used - 1, eid);
+    if (used == tile) {
+      const int64_t pos = offsets.GetValue(b);
+      StoreTile(sorted + pos, stage[b * tile], tile);
+      offsets.SetValue(b, pos + tile);
+      sizes.SetValue(b, 0);
+    } else {
+      sizes.SetValue(b, used);
+    }
+  }
+  for (uint32_t b = 0; b < bins; ++b) {
+    const uint32_t used = sizes.GetValue(b);
+    if (used) StoreTile(sorted + offsets.GetValue(b), stage[b * tile], used);
+  }
+}
+
+template <typename Id>
+__aicore__ inline Id SortedRow(const __gm__ Id* rows, const __gm__ Id* order, int64_t i) {
+  return rows[order ? order[i] : i];
+}
+
+template <typename Id>
+__aicore__ inline void AssembleCSR(
+    const __gm__ Id* row, const __gm__ Id* col, const __gm__ Id* data,
+    const __gm__ Id* order, GM_ADDR ptr, GM_ADDR indices, GM_ADDR eids,
+    GM_ADDR status, int64_t rows, int64_t cols, int64_t nnz) {
+  const uint32_t block = GetBlockIdx();
+  const int64_t rowBegin = SplitAt(rows + 1, block), rowEnd = SplitAt(rows + 1, block + 1);
+  const int64_t edgeBegin = SplitAt(nnz, block), edgeEnd = SplitAt(nnz, block + 1);
+  TPipe pipe;
+  SparseOutputBuffer<Id> ptrOut, colOut, eidOut;
+  ptrOut.Init(&pipe, ptr, rowBegin);
+  colOut.Init(&pipe, indices, edgeBegin);
+  eidOut.Init(&pipe, eids, edgeBegin);
+  TBuf<TPosition::VECCALC> statusBuf;
+  pipe.InitBuffer(statusBuf, 32);
+
+  // Start each core at the first edge of its own row range. Empty rows all
+  // share a pointer and require no additional search or histogram storage.
+  int64_t low = 0, high = nnz;
+  while (low < high) {
+    const int64_t mid = low + (high - low) / 2;
+    if (SortedRow(row, order, mid) < rowBegin) low = mid + 1;
+    else high = mid;
+  }
+  int64_t edge = low;
+  for (int64_t r = rowBegin; r < rowEnd;) {
+    while (edge < nnz && SortedRow(row, order, edge) < r) ++edge;
+    const int64_t next = edge < nnz ? static_cast<int64_t>(SortedRow(row, order, edge)) : rows;
+    const int64_t run_end = next >= rowEnd - 1 ? rowEnd : next + 1;
+    ptrOut.AppendRepeated(static_cast<Id>(edge), run_end - r);
+    r = run_end;
+  }
+  ptrOut.Flush();
+
+  int32_t invalid = 0;
+  for (int64_t i = edgeBegin; i < edgeEnd; ++i) {
+    const Id src = order ? order[i] : static_cast<Id>(i);
+    const Id r = row[src], c = col[src];
+    if (r < 0 || r >= rows || c < 0 || c >= cols ||
+        (i && r < SortedRow(row, order, i - 1))) invalid = 1;
+    colOut.Append(c);
+    eidOut.Append(data ? data[src] : src);
+  }
+  colOut.Flush();
+  eidOut.Flush();
+  auto flag = statusBuf.Get<int32_t>();
+  flag.SetValue(0, invalid);
+  StoreTile(reinterpret_cast<__gm__ int32_t*>(status) + block, flag, 1);
+}
+
 }  // namespace
 
 extern "C" __global__ __aicore__ void coo_to_csr_count_int32(
@@ -364,4 +500,27 @@ extern "C" __global__ __aicore__ void coo_to_csr_scatter_int64(
       rows, cols, data, indptr, out_indices, out_data, row_split, tiling,
       &pipe);
   op.Process();
+}
+
+extern "C" __global__ __aicore__ void coo_to_csr_radix(
+    GM_ADDR rows, GM_ADDR order, GM_ADDR sorted, GM_ADDR hist,
+    int64_t nnz, uint32_t shift, uint32_t bits, uint32_t scatter) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#define RADIX(I) RadixPass((const __gm__ I*)rows, (const __gm__ I*)order, \
+                           (__gm__ I*)sorted, (__gm__ int64_t*)hist, nnz, shift, scatter)
+  if (bits == 32) RADIX(int32_t);
+  else RADIX(int64_t);
+#undef RADIX
+}
+
+extern "C" __global__ __aicore__ void coo_to_csr_assemble(
+    GM_ADDR row, GM_ADDR col, GM_ADDR data, GM_ADDR order, GM_ADDR ptr,
+    GM_ADDR indices, GM_ADDR eids, GM_ADDR status, int64_t rows, int64_t cols,
+    int64_t nnz, uint32_t bits) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#define ASSEMBLE(I) AssembleCSR((const __gm__ I*)row, (const __gm__ I*)col, \
+    (const __gm__ I*)data, (const __gm__ I*)order, ptr, indices, eids, status, rows, cols, nnz)
+  if (bits == 32) ASSEMBLE(int32_t);
+  else ASSEMBLE(int64_t);
+#undef ASSEMBLE
 }

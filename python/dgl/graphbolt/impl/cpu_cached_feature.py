@@ -11,6 +11,7 @@ from ..feature_store import (
     wrap_with_cached_feature,
 )
 
+from . import npu_host
 from .cpu_feature_cache import CPUFeatureCache
 
 __all__ = ["CPUCachedFeature", "cpu_cached_feature"]
@@ -95,6 +96,10 @@ class CPUCachedFeature(Feature):
         >>> assert stage + 1 == feature.read_async_num_stages(ids.device)
         >>> result = future.wait()  # result contains the read values.
         """
+        if ids.device.type == "npu":
+            # The CPU cache policy and its data are explicitly host-resident.
+            yield npu_host.submit(ids.device, self.read, ids)
+            return
         policy = self._feature._policy
         cache = self._feature._cache
         if ids.is_cuda and self.is_pinned():
@@ -391,6 +396,8 @@ class CPUCachedFeature(Feature):
         int
             The number of stages of the read_async operation.
         """
+        if ids_device.type == "npu":
+            return 1
         if ids_device.type == "cuda":
             return 4 + self._fallback_feature.read_async_num_stages(
                 torch.device("cpu")
@@ -444,6 +451,8 @@ class CPUCachedFeature(Feature):
                 (cache_size,) + feat0.shape[1:], feat0.dtype
             )
         else:
+            if ids.device.type == "npu":
+                ids, value = ids.cpu(), value.cpu()
             self._fallback_feature.update(value, ids)
             self._feature.replace(ids, value, None, self._offset)
 

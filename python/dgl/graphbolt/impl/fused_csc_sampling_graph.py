@@ -22,6 +22,9 @@ __all__ = [
 ]
 
 
+from . import npu_host
+
+
 class _SampleNeighborsWaiter:
     def __init__(
         self, fn, future, seed_offsets, fetching_original_edge_ids_is_optional
@@ -100,6 +103,8 @@ class FusedCSCSamplingGraph(SamplingGraph):
         # truly in-place, we need to use cudaHostRegister. Then, we need to use
         # cudaHostUnregister to unpin the tensor in the destructor.
         # https://github.com/pytorch/pytorch/issues/32167#issuecomment-753551842
+        for owner in getattr(self, "_npu_pinned", {}).values():
+            owner.unpin_memory_()
         if hasattr(self, "_is_inplace_pinned"):
             for tensor in self._is_inplace_pinned:
                 assert self._inplace_unpinner(tensor.data_ptr()) == 0
@@ -504,6 +509,7 @@ class FusedCSCSamplingGraph(SamplingGraph):
         """
         self._c_csc_graph.add_edge_attribute(name, tensor)
 
+    @npu_host.mapped_sampling
     def in_subgraph(
         self,
         nodes: Union[torch.Tensor, Dict[str, torch.Tensor]],
@@ -587,6 +593,16 @@ class FusedCSCSamplingGraph(SamplingGraph):
             homogeneous_node_offsets.append(
                 homogeneous_node_offsets[-1] + len(ids)
             )
+        if not homogeneous_nodes:
+            empty = self.indices.new_empty(0)
+            if timestamps is not None:
+                return (
+                    empty,
+                    homogeneous_node_offsets,
+                    next(iter(timestamps.values()))[:0],
+                    None,
+                )
+            return empty, homogeneous_node_offsets
         if timestamps is not None:
             homogeneous_time_windows = (
                 torch.cat(homogeneous_time_windows)
@@ -662,7 +678,14 @@ class FusedCSCSamplingGraph(SamplingGraph):
                 )
                 for ntype, ntype_id in self.node_type_to_id.items():
                     # Get all nodes of a specific node type in column.
-                    nids = torch.nonzero(node_types == ntype_id).view(-1)
+                    if seed_offsets is not None and indptr.device.type == "npu":
+                        nids = torch.arange(
+                            seed_offsets[ntype_id],
+                            seed_offsets[ntype_id + 1],
+                            device=indptr.device,
+                        )
+                    else:
+                        nids = torch.nonzero(node_types == ntype_id).view(-1)
                     nids_original_indptr = indptr[nids + 1]
                     for etype, etype_id in self.edge_type_to_id.items():
                         src_ntype, _, dst_ntype = etype_str_to_tuple(etype)
@@ -677,8 +700,10 @@ class FusedCSCSamplingGraph(SamplingGraph):
                         cum_edges = torch.searchsorted(
                             eids, nids_original_indptr, right=False
                         )
+                        if indptr.device.type == "npu":
+                            cum_edges = cum_edges.to(indptr.dtype)
                         sub_indptr[etype] = torch.cat(
-                            (torch.tensor([0], device=indptr.device), cum_edges)
+                            (cum_edges.new_zeros(1), cum_edges)
                         )
                         original_hetero_edge_ids[etype] = original_edge_ids[
                             eids
@@ -747,6 +772,7 @@ class FusedCSCSamplingGraph(SamplingGraph):
             _edge_ids_in_fused_csc_sampling_graph=edge_ids_in_fused_csc_sampling_graph,
         )
 
+    @npu_host.mapped_sampling
     def sample_neighbors(
         self,
         seeds: Union[torch.Tensor, Dict[str, torch.Tensor]],
@@ -981,6 +1007,7 @@ class FusedCSCSamplingGraph(SamplingGraph):
             0,  # seed2_contribution, labor_parameter
         )
 
+    @npu_host.mapped_sampling
     def sample_layer_neighbors(
         self,
         seeds: Union[torch.Tensor, Dict[str, torch.Tensor]],
@@ -1144,6 +1171,7 @@ class FusedCSCSamplingGraph(SamplingGraph):
                 returning_indices_and_original_edge_ids_are_optional,
             )
 
+    @npu_host.mapped_sampling
     def temporal_sample_neighbors(
         self,
         seeds: Union[torch.Tensor, Dict[str, torch.Tensor]],
@@ -1247,6 +1275,7 @@ class FusedCSCSamplingGraph(SamplingGraph):
             C_sampled_subgraph, seed_offsets
         )
 
+    @npu_host.mapped_sampling
     def temporal_sample_layer_neighbors(
         self,
         seeds: Union[torch.Tensor, Dict[str, torch.Tensor]],
@@ -1493,11 +1522,24 @@ class FusedCSCSamplingGraph(SamplingGraph):
             self.node_attributes,
             self.edge_attributes,
         )
+        if device == "pinned" and npu_host.npu_only():
+            self2._apply_to_members(
+                lambda t: (
+                    t.to("cpu", copy=True) if isinstance(t, torch.Tensor) else t
+                )
+            )
+            return self2.pin_memory_()
         return self2._apply_to_members(_pin if device == "pinned" else _to)
 
     def pin_memory_(self):
         """Copy `FusedCSCSamplingGraph` to the pinned memory in-place. Returns
         the same object modified in-place."""
+        if npu_host.npu_only():
+            if not hasattr(self, "_npu_pinned"):
+                self._npu_pinned = {}
+            return self._apply_to_members(
+                lambda t: npu_host.pin_inplace(t, self._npu_pinned)
+            )
         if is_wsl():
             gb_warning(
                 "In place pinning is not supported on WSL. "
@@ -1563,6 +1605,11 @@ class FusedCSCSamplingGraph(SamplingGraph):
             self.csc_indptr.dtype,
             dtypes,
             has_original_edge_ids,
+            device=(
+                self.csc_indptr.device
+                if self.csc_indptr.device.type == "npu"
+                else None
+            ),
         )
 
 

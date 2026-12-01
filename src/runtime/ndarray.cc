@@ -13,6 +13,9 @@
 #include <string.h>
 
 #include "runtime_base.h"
+#if defined(DGL_USE_ASCEND) && !defined(DGL_USE_CUDA)
+#include "ascend/host_memory.h"
+#endif
 
 namespace dgl {
 
@@ -61,6 +64,9 @@ inline size_t GetDataAlignment(const DGLArray& arr) {
 
 void NDArray::Internal::DefaultDeleter(NDArray::Container* ptr) {
   using dgl::runtime::NDArray;
+#if defined(DGL_USE_ASCEND) && !defined(DGL_USE_CUDA)
+  if (ptr->dl_tensor.ctx.device_type == kDGLCPU) UnpinAscendHostStorage(ptr);
+#endif
   if (ptr->manager_ctx != nullptr) {
     static_cast<NDArray::Container*>(ptr->manager_ctx)->DecRef();
   } else if (ptr->mem) {
@@ -234,6 +240,10 @@ void NDArray::RecordedCopyFromTo(
 NDArray NDArray::PinnedEmpty(
     std::vector<int64_t> shape, DGLDataType dtype, DGLContext ctx) {
   CHECK_EQ(ctx.device_type, kDGLCPU) << "Only NDArray on CPU can be pinned";
+#if defined(DGL_USE_ASCEND) && !defined(DGL_USE_CUDA)
+  NDArray ret = Empty(shape, dtype, ctx);
+  ret.PinMemory_();
+#else
   NDArray ret = Internal::Create(shape, dtype, ctx);
   size_t size = GetDataSize(ret.data_->dl_tensor);
   if (size > 0) {
@@ -247,19 +257,39 @@ NDArray NDArray::PinnedEmpty(
         << " and the function deleter is " << ret.data_->pytorch_raw_deleter_;
     ret.data_->pinned_by_pytorch_ = true;
   }
+#endif
   return ret;
 }
 
 void NDArray::PinContainer(NDArray::Container* ptr) {
+#if defined(DGL_USE_ASCEND) && !defined(DGL_USE_CUDA)
+  const auto& tensor = ptr->dl_tensor;
+  CHECK_EQ(tensor.ctx.device_type, kDGLCPU) << "Only CPU arrays can be pinned.";
+  CHECK(DeviceAPI::Get(kDGLAscend)->IsAvailable()) << "Ascend is unavailable.";
+  size_t bytes = GetDataSize(tensor);
+  if (bytes) {
+    int64_t stride = 1;
+    for (int i = tensor.ndim - 1; i >= 0; --i) {
+      CHECK(!tensor.strides || tensor.shape[i] == 1 || tensor.strides[i] == stride)
+          << "Pinning requires contiguous CPU storage.";
+      stride *= tensor.shape[i];
+    }
+    PinAscendHostStorage(ptr, static_cast<char*>(tensor.data) + tensor.byte_offset, bytes);
+  }
+#else
   if (IsContainerPinned(ptr)) return;
   auto* tensor = &(ptr->dl_tensor);
   CHECK_EQ(tensor->ctx.device_type, kDGLCPU)
       << "Only NDArray on CPU can be pinned";
   ptr->pinned_by_dgl_ =
       DeviceAPI::Get(kDGLCUDA)->PinData(tensor->data, GetDataSize(*tensor));
+#endif
 }
 
 void NDArray::UnpinContainer(NDArray::Container* ptr) {
+#if defined(DGL_USE_ASCEND) && !defined(DGL_USE_CUDA)
+  UnpinAscendHostStorage(ptr);
+#else
   auto container_is_pinned = IsContainerPinned(ptr);
   // The tensor may be pinned outside of DGL via a different CUDA API,
   // so we cannot unpin it with cudaHostUnregister.
@@ -270,6 +300,7 @@ void NDArray::UnpinContainer(NDArray::Container* ptr) {
   // 2. pinned by DGL, unpin it
   DeviceAPI::Get(kDGLCUDA)->UnpinData(ptr->dl_tensor.data);
   ptr->pinned_by_dgl_ = false;
+#endif
 }
 
 void NDArray::RecordStream(DGLArray* tensor, DGLStreamHandle stream) {
@@ -344,6 +375,11 @@ std::shared_ptr<SharedMemory> NDArray::GetSharedMem() const {
 }
 
 bool NDArray::IsContainerPinned(NDArray::Container* ptr) {
+#if defined(DGL_USE_ASCEND) && !defined(DGL_USE_CUDA)
+  const auto& tensor = ptr->dl_tensor;
+  return tensor.ctx.device_type == kDGLCPU && tensor.data && IsAscendHostStoragePinned(
+      static_cast<char*>(tensor.data) + tensor.byte_offset, GetDataSize(tensor));
+#else
   if (ptr->pinned_by_dgl_ || ptr->pinned_by_pytorch_) return true;
   auto* tensor = &(ptr->dl_tensor);
   // Can only be pinned if on CPU...
@@ -352,6 +388,7 @@ bool NDArray::IsContainerPinned(NDArray::Container* ptr) {
   // memory.
   auto device = DeviceAPI::Get(kDGLCUDA, true);
   return device && device->IsPinned(tensor->data);
+#endif
 }
 
 void NDArray::Save(dmlc::Stream* strm) const {

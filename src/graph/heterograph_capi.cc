@@ -332,14 +332,6 @@ DGL_REGISTER_GLOBAL("heterograph_index._CAPI_DGLHeteroInEdges_2")
       HeteroGraphRef hg = args[0];
       dgl_type_t etype = args[1];
       IdArray vids = args[2];
-#ifdef DGL_USE_ASCEND
-      if (vids.defined() && vids->ctx.device_type == kDGLAscend) {
-        // Force the lazy COO materialization. Ordering of torch_npu
-        // host-queue writes to `vids` is handled by the python stream
-        // bridge, and DGL kernels serialize on the default ACL stream.
-        hg->GetCOOMatrix(etype);
-      }
-#endif
       const auto& ret = hg->InEdges(etype, vids);
       *rv = ConvertEdgeArrayToPackedFunc(ret);
 #ifdef DGL_USE_ASCEND
@@ -781,11 +773,7 @@ DGL_REGISTER_GLOBAL("transform._CAPI_DGLHeteroSortOutEdges")
       NDArray tag = args[1];
       int64_t num_tag = args[2];
 
-      CHECK_EQ(hg->Context().device_type, kDGLCPU)
-          << "Only support sorting by tag on cpu";
       CHECK(aten::IsValidIdArray(tag));
-      CHECK_EQ(tag->ctx.device_type, kDGLCPU)
-          << "Only support sorting by tag on cpu";
 
       const auto csr = hg->GetCSRMatrix(0);
 
@@ -806,11 +794,7 @@ DGL_REGISTER_GLOBAL("transform._CAPI_DGLHeteroSortInEdges")
       NDArray tag = args[1];
       int64_t num_tag = args[2];
 
-      CHECK_EQ(hg->Context().device_type, kDGLCPU)
-          << "Only support sorting by tag on cpu";
       CHECK(aten::IsValidIdArray(tag));
-      CHECK_EQ(tag->ctx.device_type, kDGLCPU)
-          << "Only support sorting by tag on cpu";
 
       const auto csc = hg->GetCSCMatrix(0);
 

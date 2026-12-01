@@ -4,16 +4,23 @@ from operator import mul
 
 import torch
 
+from .npu_cache import cache_device, NpuFeatureCache
+
 
 class GPUFeatureCache(object):
     """High-level wrapper for GPU embedding cache"""
 
-    def __init__(self, cache_shape, dtype):
-        major, _ = torch.cuda.get_device_capability()
-        assert (
-            major >= 7
-        ), "GPUFeatureCache is supported only on CUDA compute capability >= 70 (Volta)."
-        self._cache = torch.ops.graphbolt.gpu_cache(cache_shape, dtype)
+    def __init__(self, cache_shape, dtype, device=None):
+        device = self.device = cache_device(device)
+        if device.type == "npu":
+            self._cache = NpuFeatureCache(cache_shape, dtype, device)
+        else:
+            major, _ = torch.cuda.get_device_capability(device)
+            assert (
+                major >= 7
+            ), "GPUFeatureCache is supported only on CUDA compute capability >= 70 (Volta)."
+            with torch.cuda.device(device):
+                self._cache = torch.ops.graphbolt.gpu_cache(cache_shape, dtype)
         element_size = torch.tensor([], dtype=dtype).element_size()
         self.max_size_in_bytes = reduce(mul, cache_shape) * element_size
         self.total_miss = 0
@@ -61,7 +68,11 @@ class GPUFeatureCache(object):
         else:
             return _Waiter(self, self._cache.query(keys)).wait()
 
-    def replace(self, keys, values):
+    @property
+    def revision(self):
+        return self._cache.revision if self.device.type == "npu" else None
+
+    def replace(self, keys, values, revision=None):
         """Inserts key-value pairs into the GPU cache using the Least-Recently
         Used (LRU) algorithm to remove old key-value pairs if it is full.
 
@@ -72,7 +83,10 @@ class GPUFeatureCache(object):
         values: Tensor
             The values to insert to the GPU cache.
         """
-        self._cache.replace(keys, values)
+        if self.device.type == "npu":
+            self._cache.replace(keys, values, revision)
+        else:
+            self._cache.replace(keys, values)
 
     @property
     def miss_rate(self):

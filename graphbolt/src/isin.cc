@@ -9,6 +9,7 @@
 #include <graphbolt/isin.h>
 
 #include "./macro.h"
+#include "./npu_ops.h"
 #include "./utils.h"
 
 namespace {
@@ -48,6 +49,15 @@ torch::Tensor IsInCPU(
 
 torch::Tensor IsIn(
     const torch::Tensor& elements, const torch::Tensor& test_elements) {
+  if (npu::OnNPU(elements) || npu::OnNPU(test_elements)) {
+    TORCH_CHECK(elements.device() == test_elements.device());
+    if (!test_elements.numel())
+      return torch::zeros_like(elements, torch::kBool);
+    auto sorted = std::get<0>(test_elements.sort());
+    auto positions =
+        torch::searchsorted(sorted, elements).clamp_max(sorted.numel() - 1);
+    return sorted.index_select(0, positions) == elements;
+  }
   if (utils::is_on_gpu(elements) && utils::is_on_gpu(test_elements)) {
     GRAPHBOLT_DISPATCH_CUDA_ONLY_DEVICE(
         c10::DeviceType::CUDA, "IsInOperation",
@@ -70,6 +80,9 @@ torch::Tensor IsNotInIndex(
 
 c10::intrusive_ptr<Future<torch::Tensor>> IsNotInIndexAsync(
     const torch::Tensor& elements, const torch::Tensor& test_elements) {
+  if (npu::OnNPU(elements))
+    return npu::Async(
+        elements, [=] { return IsNotInIndex(elements, test_elements); });
   return async([=] { return IsNotInIndex(elements, test_elements); });
 }
 

@@ -101,6 +101,9 @@ class FeatureFetcher(MiniBatchTransformer):
         self.edge_feature_keys = edge_feature_keys
         max_val = 0
         if overlap_fetch:
+            devices = ["cpu", "cuda"]
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                devices.append("npu")
             for feature_key_list in [
                 get_feature_key_list(node_feature_keys, "node"),
                 get_feature_key_list(edge_feature_keys, "edge"),
@@ -108,7 +111,7 @@ class FeatureFetcher(MiniBatchTransformer):
                 for feature_key in feature_key_list:
                     if feature_key not in feature_store:
                         continue
-                    for device_str in ["cpu", "cuda"]:
+                    for device_str in devices:
                         try:
                             max_val = max(
                                 feature_store[

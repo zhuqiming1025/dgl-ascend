@@ -139,6 +139,42 @@ def _make_coo_pair(src, dst, num_nodes, device, cpu):
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_coo_many_parallel_edges_per_query(dtype):
+    device, cpu = _setup()
+    if device is None:
+        pytest.skip("Ascend NPU required")
+    # Interleave two frequent edge pairs with occasional unrelated edges.
+    edge = torch.arange(8197, dtype=dtype)
+    src = torch.where(edge % 5 == 0, 3, edge % 2).to(dtype)
+    dst = ((src + 1) % 4).to(dtype)
+    actual, reference = _make_coo_pair(src, dst, 4, device, cpu)
+    u = torch.tensor([1, 2, 0, 1, 3], dtype=dtype)
+    v = torch.tensor([2, 0, 1, 2, 0], dtype=dtype)
+    expected = reference.edge_ids(u, v, return_uv=True)
+    found = actual.edge_ids(u.to(device), v.to(device), return_uv=True)
+    for got, want in zip(found, expected):
+        assert got.device == actual.device
+        assert torch.equal(got.cpu(), want)
+
+
+@pytest.mark.parametrize("length", [6, 64])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_disjoint_union_preserves_each_coo_segment(length, dtype):
+    device, cpu = _setup()
+    if device is None:
+        pytest.skip("Ascend NPU required")
+    row = torch.arange(length, dtype=dtype) % 5
+    col = (row + 2) % 5
+    npu_graphs = [_make_graph(row, col, 5, device), _make_graph(col, row, 5, device)]
+    cpu_graphs = [_make_graph(row, col, 5, cpu), _make_graph(col, row, 5, cpu)]
+    expected = dgl.batch(cpu_graphs).edges(order="eid")
+    for _ in range(4):
+        actual = dgl.batch(npu_graphs).edges(order="eid")
+        for got, want in zip(actual, expected):
+            assert torch.equal(got.cpu(), want)
+
+
 # A shared pool of COO matrices used across operators.
 # (name, src, dst, num_nodes, row_sorted)
 TEST_CASES = [

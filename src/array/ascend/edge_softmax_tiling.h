@@ -70,3 +70,14 @@ struct EdgeSoftmaxTilingData {
     uint32_t numHeadsAlignedH;   // num_heads 向上对齐到 32B（以 FP16 元素计，即 16 的倍数）
     uint32_t ubSize;             // UB 容量（字节），Host 侧动态获取后传入
 };
+
+struct EdgeSoftmaxGeneralTiling {
+    int64_t rows;
+    int64_t width;
+    uint32_t indexBits;
+    uint32_t dtype;
+    uint32_t backward;
+};
+constexpr uint32_t DTYPE_BF16 = 2;
+constexpr uint32_t DTYPE_FP64 = 3;
+constexpr uint32_t kEdgeSoftmaxTile = 32;

@@ -46,11 +46,13 @@ def farthest_point_sampler(pos, npoints, start_idx=None):
     """
     ctx = F.context(pos)
     B, N, C = pos.shape
-    pos = pos.reshape(-1, C)
+    if npoints == 0 or B == 0:
+        return F.zeros((B, npoints), dtype=F.int64, ctx=ctx)
+    pos = pos.reshape(B * N, C)
     dist = F.zeros((B * N), dtype=pos.dtype, ctx=ctx)
     if start_idx is None:
         start_idx = F.randint(
-            shape=(B,), dtype=F.int64, ctx=ctx, low=0, high=N - 1
+            shape=(B,), dtype=F.int64, ctx=ctx, low=0, high=N
         )
     else:
         if start_idx >= N or start_idx < 0:

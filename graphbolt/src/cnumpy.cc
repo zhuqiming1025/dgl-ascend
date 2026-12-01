@@ -124,6 +124,9 @@ void OnDiskNpyArray::ParseNumpyHeader() {
 c10::intrusive_ptr<Future<torch::Tensor>> OnDiskNpyArray::IndexSelect(
     torch::Tensor index) {
 #ifdef HAVE_LIBRARY_LIBURING
+  TORCH_CHECK(
+      index.device().is_cpu(),
+      "Disk row offsets must be submitted from host memory");
   return IndexSelectIOUring(index);
 #else
   TORCH_CHECK(false, "OnDiskNpyArray is not supported on non-Linux systems.");

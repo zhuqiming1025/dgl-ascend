@@ -9,6 +9,7 @@ from .base import dgl_warning, DGLError
 from .init import zero_initializer
 from .storages import TensorStorage
 from .utils import gather_pinned_tensor_rows, pin_memory_inplace
+from .utils.pin_memory import _uses_ascend_host_pinning
 
 
 class _LazyIndex(object):
@@ -534,8 +535,13 @@ class Column(TensorStorage):
 
         Does nothing if the storage is already pinned.
         """
-        if not self.pinned_by_dgl and not F.is_pinned(self.data):
-            self._data_nd = pin_memory_inplace(self.data)
+        if self.pinned_by_dgl:
+            return
+        data = self.data
+        # Each column must own its Ascend registration while another graph
+        # or feature column sharing the same host storage can be unpinned.
+        if _uses_ascend_host_pinning(data) or not F.is_pinned(data):
+            self._data_nd = pin_memory_inplace(data)
             self.pinned_by_dgl = True
 
     def unpin_memory_(self):

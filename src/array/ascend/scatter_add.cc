@@ -1,185 +1,128 @@
-/*
- * @file src/array/ascend/scatter_add.cc
- * @brief Host launcher + template specializations for Scatter Add on Ascend.
- *
- * Mirrors segment_reduce.cc:
- *   - aclrtlaunch_scatter_add: tiling malloc'd on GM + aclrtMemcpy H2D +
- *     launch + aclrtSynchronizeStream + aclrtFree.
- *   - int64 idx -> int32 conversion via CopyTo(CPU) + AsNumBits(32) + CopyTo(NPU),
- *     identical to segment_reduce.cc:196-199.
- *   - dtype coverage: int32/int64 x float32 supported; half(uint16_t)/double
- *     LOG(FATAL) placeholders (matches segment_reduce.cc specializations).
- *
- * NOTE on BFloat16: under the non-CUDA build (USE_CUDA=OFF), the
- * ATEN_FLOAT_TYPE_SWITCH_16BITS macro LOG(FATAL)s Ascend+BFloat16 before it
- * reaches any specialization, so no BFloat16 specialization is required here,
- * consistent with segment_reduce.cc.
- */
-#include <dgl/array.h>
-#include "../kernel_decl.h"
-
-#include <algorithm>
-#include <cstdint>
-#include <string>
-#include <vector>
-
 #ifdef DGL_USE_ASCEND
-#include <acl/acl.h>
-#include <acl/acl_rt.h>
-#define ASCEND_CALL(func)                                    \
-  {                                                          \
-    aclError e = (func);                                     \
-    CHECK(e == ACL_SUCCESS) << "Ascend Error, code: " << e; \
-  }
 
-struct ScatterAddTilingData {
-  uint32_t N;        // feat rows
-  uint32_t M;        // out rows
-  uint32_t featDim;  // elements per row
-};
+#include <limits>
 
-#ifndef ACLRT_LAUNCH_KERNEL
-#define ACLRT_LAUNCH_KERNEL(kernel_func) aclrtlaunch_##kernel_func
-#endif
+#include "../kernel_decl.h"
+#include "scatter_add.h"
+#include "scatter_add_tiling.h"
+#include "sparse_launch.h"
+#include "segment_reduce_dtype.h"
 
-// The ACLRT_LAUNCH_KERNEL macro expands to aclrtlaunch_<kernel_func_name>.
-// The device kernel function is named `kernel_scatter_add` (see
-// scatter_add_kernel.cpp), so the host-side launcher symbol is
-// `aclrtlaunch_kernel_scatter_add`.
 extern "C" uint32_t aclrtlaunch_kernel_scatter_add(
-    uint32_t blockDim, aclrtStream stream, void* feat, void* idx,
-    void* out, void* tiling);
-#endif  // DGL_USE_ASCEND
+    uint32_t, aclrtStream, void*, void*, void*, void*);
+extern "C" uint32_t aclrtlaunch_kernel_update_grad_minmax_hetero(
+    uint32_t, aclrtStream, void*, void*, void*, void*, void*);
+extern "C" uint32_t aclrtlaunch_scatter_accumulate(
+    uint32_t, aclrtStream, void*, void*, void*, int64_t, int64_t, int64_t,
+    int64_t, int64_t, uint32_t, uint32_t);
 
 namespace dgl {
 namespace aten {
+namespace ascend {
 
-#ifdef DGL_USE_ASCEND
-namespace {
+void ScatterAccumulate(
+    const std::vector<ScatterInput>& inputs, NDArray out, int64_t type) {
+  CHECK_GE(out->ndim, 1);
+  if (inputs.empty() || !out.NumElements()) return;
+  const auto ctx = out->ctx;
+  const int64_t rows = out->shape[0], width = out.NumElements() / rows;
+  const uint32_t bits = out->dtype.bits, idBits = inputs.front().indices->dtype.bits;
+  CheckSparseLaunch(aclrtSetDevice(ctx.device_id), "set device");
+  auto* api = runtime::DeviceAPI::Get(ctx);
+  auto stream = runtime::getCurrentAscendStream();
+  std::vector<ScatterSource> records;
+  bool fast = bits == 32 && idBits == 32 &&
+              out.NumElements() <= std::numeric_limits<uint32_t>::max();
+  for (const auto& input : inputs) {
+    const auto& feat = input.features;
+    CHECK_EQ(feat->ctx, ctx);
+    CHECK_EQ(input.indices->ctx, ctx);
+    CHECK_EQ(feat->dtype, out->dtype);
+    CHECK_EQ(input.indices->dtype, inputs.front().indices->dtype);
+    CHECK_EQ(feat->ndim, out->ndim);
+    for (int i = 1; i < feat->ndim; ++i) CHECK_EQ(feat->shape[i], out->shape[i]);
+    if (input.types.defined()) {
+      CHECK_EQ(input.types->dtype, input.indices->dtype);
+      CHECK_EQ(input.types->ctx, ctx);
+      CHECK_EQ(input.types.NumElements(), feat.NumElements());
+      CHECK_EQ(input.indices.NumElements(), feat.NumElements());
+    } else {
+      CHECK_EQ(input.indices.NumElements(), feat->shape[0]);
+    }
+    if (!feat.NumElements()) continue;
+    const int64_t n = feat->shape[0];
+    records.push_back({reinterpret_cast<uint64_t>(SparsePointer(feat)),
+                       reinterpret_cast<uint64_t>(SparsePointer(input.indices)),
+                       reinterpret_cast<uint64_t>(SparsePointer(input.types)), n});
 
-// blockDim = min(N, vectorCoreCount), runtime query for A2/A3 compatibility.
-template <typename IdType, typename DType>
-void LaunchScatterAddKernel(
-    int device_id, int64_t num_items, int64_t num_segments, int64_t feat_dim,
-    const void* feat_ptr, const void* idx_ptr, void* out_ptr,
-    aclrtStream stream) {
-  int64_t coreNum = 0;
-  aclrtGetDeviceInfo(device_id, ACL_DEV_ATTR_VECTOR_CORE_NUM, &coreNum);
-  if (coreNum <= 0) coreNum = 48;
-  uint32_t block_dim = static_cast<uint32_t>(
-      num_items > 0 ? std::min<int64_t>(num_items, coreNum) : 1);
+    // The vectorized atomic kernels stage at least one aligned row in UB,
+    // and the homogeneous kernel also stages all indices owned by one core.
+    const int64_t cores = SparseBlockCount(ctx, n);
+    const int64_t rowBytes = ((width - 1) / 8 + 1) * 32;
+    const int64_t idxBytes = (((n - 1) / cores) / 8 + 1) * 32;
+    const int64_t ub = input.types.defined() ? 4 * rowBytes + 32
+                                              : 2 * rowBytes + idxBytes;
+    fast = fast && feat.NumElements() <= std::numeric_limits<uint32_t>::max() &&
+           ub <= 190 * 1024;
+  }
+  if (records.empty()) return;
 
-  ScatterAddTilingData tiling = {
-      static_cast<uint32_t>(num_items),
-      static_cast<uint32_t>(num_segments),
-      static_cast<uint32_t>(feat_dim)};
-
-  void* tiling_device = nullptr;
-  ASCEND_CALL(aclrtMalloc(
-      &tiling_device, sizeof(ScatterAddTilingData),
-      ACL_MEM_MALLOC_HUGE_FIRST));
-  ASCEND_CALL(aclrtMemcpy(
-      tiling_device, sizeof(ScatterAddTilingData), &tiling,
-      sizeof(ScatterAddTilingData), ACL_MEMCPY_HOST_TO_DEVICE));
-
-  aclError launch_err = aclrtlaunch_kernel_scatter_add(
-      block_dim, stream, const_cast<void*>(feat_ptr),
-      const_cast<void*>(idx_ptr), out_ptr, tiling_device);
-  if (launch_err != ACL_SUCCESS) {
-    ASCEND_CALL(aclrtFree(tiling_device));
-    LOG(FATAL) << "ScatterAdd kernel launch failed with error code: "
-               << launch_err;
+  if (fast) {
+    runtime::Workspace<uint32_t> control(api, ctx, 4);
+    for (const auto& rec : records) {
+      uint32_t t[] = {static_cast<uint32_t>(rec.rows), static_cast<uint32_t>(rows),
+                      static_cast<uint32_t>(width), static_cast<uint32_t>(type)};
+      CheckSparseLaunch(aclrtMemcpy(control.get(), sizeof(t), t, sizeof(t),
+                                    ACL_MEMCPY_HOST_TO_DEVICE), "copy atomic scatter tiling");
+      auto* feat = reinterpret_cast<void*>(rec.features);
+      auto* idx = reinterpret_cast<void*>(rec.indices);
+      auto* types = reinterpret_cast<void*>(rec.types);
+      const auto blocks = SparseBlockCount(ctx, rec.rows);
+      const auto err = types
+          ? aclrtlaunch_kernel_update_grad_minmax_hetero(blocks, stream, feat, idx,
+                types, SparsePointer(out), control.get())
+          : aclrtlaunch_kernel_scatter_add(blocks, stream, feat, idx, SparsePointer(out),
+                control.get());
+      CheckSparseLaunch(err, "atomic scatter add");
+      CheckSparseLaunch(aclrtSynchronizeStream(stream), "synchronize atomic scatter add");
+    }
+    return;
   }
 
-  ASCEND_CALL(aclrtSynchronizeStream(stream));
-  ASCEND_CALL(aclrtFree(tiling_device));
+  const auto blocks = SparseBlockCount(ctx, width);
+  const int64_t columns = (width - 1) / blocks + 1;
+  const int64_t stride = ((rows * columns - 1) / 16 + 1) * 16;
+  const size_t accBytes = bits == 64 ? 8 : 4;
+  CHECK_LE(static_cast<size_t>(stride),
+           std::numeric_limits<size_t>::max() / blocks / accBytes);
+  runtime::Workspace<void> scratch(api, ctx, static_cast<size_t>(stride) * blocks * accBytes);
+  runtime::Workspace<ScatterSource> table(api, ctx, records.size());
+  const size_t tableBytes = records.size() * sizeof(ScatterSource);
+  CheckSparseLaunch(aclrtMemcpy(table.get(), tableBytes, records.data(), tableBytes,
+                                ACL_MEMCPY_HOST_TO_DEVICE), "copy scatter sources");
+  CheckSparseLaunch(aclrtlaunch_scatter_accumulate(blocks, stream, table.get(),
+      SparsePointer(out), scratch.get(), records.size(), rows, width, type, stride,
+      idBits, static_cast<uint32_t>(ReduceFeatureType(bits, out->dtype.code == kDGLBfloat))),
+      "scatter add");
+  CheckSparseLaunch(aclrtSynchronizeStream(stream), "synchronize scatter add");
 }
 
-// Shared implementation for int32 idx x float feat.
-template <typename IdType, typename DType>
-void ScatterAddAscendImpl(NDArray feat, NDArray idx, NDArray out) {
-  DGLContext ctx = feat->ctx;
-  ASCEND_CALL(
-      aclrtSynchronizeDevice());  // ensure PyTorch NPU ops complete before
-                                  // touching feat/idx/out
-  ASCEND_CALL(aclrtSetDevice(ctx.device_id));
+}  // namespace ascend
 
-  int64_t num_items = feat->shape[0];
-  int64_t num_segments = out->shape[0];
-  int64_t feat_dim = 1;
-  for (int i = 1; i < out->ndim; ++i) feat_dim *= out->shape[i];
-
-  // Use the default ACL stream (nullptr). Correctness is ensured by the
-  // aclrtSynchronizeDevice() above, not by stream alignment. Matches
-  // segment_reduce.cc:139.
-  aclrtStream stream = nullptr;
-
-  LaunchScatterAddKernel<IdType, DType>(
-      ctx.device_id, num_items, num_segments, feat_dim, feat->data, idx->data, out->data,
-      stream);
-}
-
-}  // namespace
-#endif  // DGL_USE_ASCEND
-
-// ---- Supported: int32/int64 x float32 ----
-
-template <>
-void ScatterAdd<kDGLAscend, int32_t, float>(
-    NDArray feat, NDArray idx, NDArray out) {
-#ifdef DGL_USE_ASCEND
-  ScatterAddAscendImpl<int32_t, float>(feat, idx, out);
-#else
-  LOG(FATAL) << "Ascend support is not compiled. Please compile with "
-                "-DUSE_ASCEND=ON";
-#endif
-}
-
-template <>
-void ScatterAdd<kDGLAscend, int64_t, float>(
-    NDArray feat, NDArray idx, NDArray out) {
-#ifdef DGL_USE_ASCEND
-  // int64 idx -> int32 (AsNumBits is a width-preserving cast, not truncation).
-  // Same pattern as segment_reduce.cc:196-199.
-  NDArray idx_cpu = idx.CopyTo(DGLContext{kDGLCPU, 0});
-  IdArray idx_i32_cpu = aten::AsNumBits(idx_cpu, 32);
-  NDArray idx_i32 = idx_i32_cpu.CopyTo(idx->ctx);
-  ScatterAddAscendImpl<int32_t, float>(feat, idx_i32, out);
-#else
-  LOG(FATAL) << "Ascend support is not compiled. Please compile with "
-                "-DUSE_ASCEND=ON";
-#endif
-}
-
-// ---- Unsupported dtypes: half(uint16_t) / double placeholders ----
-
-template <>
-void ScatterAdd<kDGLAscend, int32_t, uint16_t>(
-    NDArray feat, NDArray idx, NDArray out) {
-  LOG(FATAL) << "Current Ascend scatter_add kernel only supports float "
-                "features.";
-}
-
-template <>
-void ScatterAdd<kDGLAscend, int64_t, uint16_t>(
-    NDArray feat, NDArray idx, NDArray out) {
-  LOG(FATAL) << "Current Ascend scatter_add kernel only supports float "
-                "features.";
-}
-
-template <>
-void ScatterAdd<kDGLAscend, int32_t, double>(
-    NDArray feat, NDArray idx, NDArray out) {
-  LOG(FATAL) << "Current Ascend scatter_add kernel only supports float "
-                "features.";
-}
-
-template <>
-void ScatterAdd<kDGLAscend, int64_t, double>(
-    NDArray feat, NDArray idx, NDArray out) {
-  LOG(FATAL) << "Current Ascend scatter_add kernel only supports float "
-                "features.";
-}
+#define DEFINE_SCATTER(Id, T)                                      \
+  template <>                                                       \
+  void ScatterAdd<kDGLAscend, Id, T>(                               \
+      NDArray feat, NDArray idx, NDArray out) {                      \
+    ascend::ScatterAccumulate({{feat, idx, NDArray()}}, out, 0);     \
+  }
+DEFINE_SCATTER(int32_t, uint16_t)
+DEFINE_SCATTER(int32_t, float)
+DEFINE_SCATTER(int32_t, double)
+DEFINE_SCATTER(int64_t, uint16_t)
+DEFINE_SCATTER(int64_t, float)
+DEFINE_SCATTER(int64_t, double)
+#undef DEFINE_SCATTER
 
 }  // namespace aten
 }  // namespace dgl
+#endif

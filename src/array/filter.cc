@@ -18,10 +18,20 @@ using namespace dgl::runtime;
 template <DGLDeviceType XPU, typename IdType>
 FilterRef CreateSetFilter(IdArray set);
 
+#ifdef DGL_USE_ASCEND
+FilterRef CreateAscendSetFilter(IdArray set);
+#endif
+
 DGL_REGISTER_GLOBAL("utils.filter._CAPI_DGLFilterCreateFromSet")
     .set_body([](DGLArgs args, DGLRetValue* rv) {
       IdArray array = args[0];
       auto ctx = array->ctx;
+#ifdef DGL_USE_ASCEND
+      if (ctx.device_type == kDGLAscend) {
+        *rv = CreateAscendSetFilter(array);
+        return;
+      }
+#endif
       // TODO(nv-dlasalle): Implement CPU version.
       if (ctx.device_type == kDGLCUDA) {
 #ifdef DGL_USE_CUDA

@@ -84,3 +84,45 @@ plus `c10_npu` from `torch_npu`). Keep the following in mind at runtime:
    `python/setup.py` `install_requires` (currently `torch==2.8.0`,
    `torch_npu==2.8.0.post2`). A mismatched pair compiles/installs but segfaults on the
    first DGL kernel call.
+
+## Distributed training verification
+
+Run from the repository root with an Ascend build of DGL. The synthetic GCN
+workload creates graph partitions, trains on local NPU shards with two-hop HALO
+nodes, exchanges sparse embedding updates over HCCL, and checks the model
+replicas and convergence.
+
+NPU METIS runs the bundled METIS and GKlib on the chip's AI CPU. At
+configuration time CMake checks for an Arm compiler and the CANN APIs needed
+to load and launch the kernel. The configure log reports whether NPU METIS is
+available. Partition export writes the resulting shards and features to disk
+in the standard DGL or GraphBolt format.
+
+```bash
+torchrun --standalone --nproc-per-node=2 tests/ascend/test_dist_gcn_full_pipeline_npu.py --dataset synthetic --epochs 12
+```
+
+For two hosts, set `RDZV_ENDPOINT` to a reachable address and port on the
+first host, `RUN_ID` to the same job identifier on both hosts, and
+`PARTITION_ROOT` to an absolute shared directory. Run the following on each
+host, with one worker per allocated NPU.
+
+```bash
+torchrun --nnodes=2 --nproc-per-node=2 --rdzv-backend=c10d \
+  --rdzv-endpoint="$RDZV_ENDPOINT" --rdzv-id="$RUN_ID" \
+  tests/ascend/test_dist_gcn_full_pipeline_npu.py \
+  --dataset synthetic --epochs 12 --partition-root "$PARTITION_ROOT"
+```
+
+The GraphSAGE benchmark measures neighbor sampling, feature gathers, forward
+and backward propagation, DDP gradient synchronization, and SGD together.
+It reports aggregate seeds/s and sampled edges/s using the slowest rank.
+For a GPU comparison, use a CUDA-enabled DGL build on the GPU hosts and pass
+`--device cuda` with the same process count and workload arguments. With a
+multi-host launch, add `--min-hosts 2` to check the number of trainer hostnames.
+
+```bash
+torchrun --standalone --nproc-per-node=2 tests/ascend/bench_distributed_sage.py \
+  --device npu --nodes 1000000 --degree 12 --features 64 --fanout 8 \
+  --batch-size 1024 --warmup 10 --steps 100
+```

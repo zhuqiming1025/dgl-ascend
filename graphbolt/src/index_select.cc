@@ -12,6 +12,7 @@
 #include <numeric>
 
 #include "./macro.h"
+#include "./npu_ops.h"
 #include "./utils.h"
 
 namespace graphbolt {
@@ -20,6 +21,12 @@ namespace ops {
 constexpr int kIntGrainSize = 64;
 
 torch::Tensor IndexSelect(torch::Tensor input, torch::Tensor index) {
+  if (npu::OnNPU(input) || npu::OnNPU(index)) {
+    TORCH_CHECK(
+        input.device() == index.device(),
+        "index_select requires input and indices on the same NPU");
+    return input.index({index.to(torch::kLong)});
+  }
   if (utils::is_on_gpu(index)) {
     if (input.is_pinned()) {
       GRAPHBOLT_DISPATCH_CUDA_ONLY_DEVICE(
@@ -63,12 +70,21 @@ torch::Tensor IndexSelect(torch::Tensor input, torch::Tensor index) {
 
 c10::intrusive_ptr<Future<torch::Tensor>> IndexSelectAsync(
     torch::Tensor input, torch::Tensor index) {
+  if (npu::OnNPU(index))
+    return npu::Async(index, [=] { return IndexSelect(input, index); });
   TORCH_CHECK(!utils::is_on_gpu(index) && !utils::is_on_gpu(input));
   return async([=] { return IndexSelect(input, index); });
 }
 
 c10::intrusive_ptr<Future<torch::Tensor>> ScatterAsync(
     torch::Tensor input, torch::Tensor index, torch::Tensor src) {
+  if (npu::OnNPU(input) || npu::OnNPU(src) || npu::OnNPU(index)) {
+    TORCH_CHECK(
+        input.device() == index.device() && input.device() == src.device());
+    return npu::Async(input, [=] {
+      return input.index_copy_(0, index.to(torch::kLong), src);
+    });
+  }
   TORCH_CHECK(
       !utils::is_on_gpu(input) && !utils::is_on_gpu(index) &&
       !utils::is_on_gpu(src));
@@ -119,6 +135,9 @@ std::tuple<torch::Tensor, std::vector<torch::Tensor>> IndexSelectCSCBatched(
     torch::Tensor indptr, std::vector<torch::Tensor> indices_list,
     torch::Tensor nodes, bool with_edge_ids,
     torch::optional<int64_t> output_size) {
+  if (npu::OnNPU(nodes) || npu::OnNPU(indptr))
+    return npu::SliceCSC(
+        indptr, indices_list, nodes, with_edge_ids, output_size);
   for (auto& indices : indices_list) {
     TORCH_CHECK(
         indices.sizes().size() == 1,
@@ -213,6 +232,11 @@ IndexSelectCSCBatchedAsync(
     torch::Tensor indptr, std::vector<torch::Tensor> indices_list,
     torch::Tensor nodes, bool with_edge_ids,
     torch::optional<int64_t> output_size) {
+  if (npu::OnNPU(nodes))
+    return npu::Async(nodes, [=] {
+      return IndexSelectCSCBatched(
+          indptr, indices_list, nodes, with_edge_ids, output_size);
+    });
   return async(
       [=] {
         return IndexSelectCSCBatched(

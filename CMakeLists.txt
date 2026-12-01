@@ -264,12 +264,24 @@ if(USE_ASCEND)
         endforeach()
 
         message(STATUS "Building AscendC kernel libraries as separate static libraries")
+        # CANN 9.1.0's legacy merge_obj_text.sh links the preprocess
+        # compiler's .o files in place. A second build cannot link them again.
+        if(EXISTS "${ASCEND_PATH}/compiler/version.info")
+          file(STRINGS "${ASCEND_PATH}/compiler/version.info" dgl_cann_legacy_relink
+               REGEX "^Version=9\\.1\\.0$" LIMIT_COUNT 1)
+        endif()
         foreach(kernel_file ${ASCENDC_KERNEL_FILES})
           get_filename_component(kernel_basename ${kernel_file} NAME_WE)
           string(REGEX REPLACE "[^A-Za-z0-9_]" "_" kernel_target_suffix ${kernel_basename})
           set(kernel_target "dgl_ascendc_${kernel_target_suffix}")
           message(STATUS "  Building AscendC kernel target: ${kernel_target}")
           ascendc_library(${kernel_target} STATIC ${kernel_file})
+          if(dgl_cann_legacy_relink AND TARGET ${kernel_target}_preprocess)
+            ExternalProject_Add_Step(${kernel_target}_preprocess refresh_relinked_objects
+              COMMAND "${CMAKE_COMMAND}" "-Dpreprocess_dir=<BINARY_DIR>"
+                      -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/util/AscendRefreshObjects.cmake"
+              DEPENDEES configure DEPENDERS build ALWAYS TRUE)
+          endif()
           list(APPEND DGL_LINKER_LIBS ${kernel_target})
         endforeach()
       else()
@@ -576,6 +588,9 @@ else(EXTERNAL_METIS_PATH)
   endif(NOT MSVC)
 endif(EXTERNAL_METIS_PATH)
 
+if(USE_ASCEND)
+  include(src/array/ascend/metis/build.cmake)
+endif()
 
 # Avoid exposing third-party symbols when using DGL as a library.
 if((NOT MSVC) AND (NOT ${CMAKE_SYSTEM_NAME} MATCHES "Darwin"))

@@ -414,22 +414,11 @@ std::pair<CSRMatrix, IdArray> CSRRowWiseSamplingUniformFused(
   }
 
   // Per-row pick counts (degrees come back to the host once).
+  CHECK_GE(num_samples, -1);
+  CHECK_LE(num_samples, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()));
+  CHECK_LT(num_rows, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()));
+  CHECK_LE(mat.num_rows, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()));
   const uint32_t fanout = select_all ? 0u : static_cast<uint32_t>(num_samples);
-  // Replacement sampling draws num_picks == fanout picks per row into a
-  // UB-sized scratch regardless of degree; a fanout beyond the window
-  // would overflow the pick scratch and output staging (the kernel's
-  // window check bounds degree, not fanout). Reject it here — sampling
-  // with replacement beyond a few thousand picks per row is far outside
-  // the training workloads this operator serves.
-  if (replace) {
-    const uint32_t ub_available = QueryUbAvailableBytesFused(ctx.device_id);
-    const uint32_t window_elems = (ub_available - kMetaUbReserveFused) /
-                                  kWindowInstancesFused / sizeof(IdType);
-    CHECK(fanout <= window_elems)
-        << "fused sampling fanout " << fanout
-        << " exceeds the per-core window of " << window_elems
-        << " (with-replace draws that many picks into UB scratch)";
-  }
   // PERF-DEBT-4 (done): the pick/partition chain runs on the DEVICE.
   // CSRGetRowNNZ leaves the degrees in GM; a single-core prep kernel
   // turns them into picks + row_split + out_starts in one scan, so the
@@ -444,7 +433,7 @@ std::pair<CSRMatrix, IdArray> CSRRowWiseSamplingUniformFused(
   IdArray row_split_arr =
       aten::NewIdArray(block_dim + 1, ctx, 8 * sizeof(uint32_t));
   IdArray out_starts_arr =
-      aten::NewIdArray(block_dim + 1, ctx, 8 * sizeof(uint32_t));
+      aten::NewIdArray(block_dim + 2, ctx, 8 * sizeof(uint32_t));
 
   uint32_t prep_tiling[5] = {
       static_cast<uint32_t>(num_rows),
@@ -475,28 +464,18 @@ std::pair<CSRMatrix, IdArray> CSRRowWiseSamplingUniformFused(
   ASCEND_CALL(aclrtSynchronizeStream(stream));
   ASCEND_CALL(aclrtFree(prep_tiling_dev));
 
-  uint32_t max_output_u32 = 0;
+  uint32_t total_words[2] = {};
   ASCEND_CALL(aclrtMemcpy(
-      &max_output_u32, sizeof(uint32_t),
+      total_words, sizeof(total_words),
       static_cast<char*>(out_starts_arr->data) + block_dim * sizeof(uint32_t),
-      sizeof(uint32_t), ACL_MEMCPY_DEVICE_TO_HOST));
-  const int64_t max_output = max_output_u32;
+      sizeof(total_words), ACL_MEMCPY_DEVICE_TO_HOST));
+  CHECK_EQ(total_words[1], 0U) << "Fused sampling exceeds 32-bit output offsets";
+  const int64_t max_output = total_words[0];
   CHECK(max_output <= static_cast<int64_t>(std::numeric_limits<IdType>::max()))
       << "Output size " << max_output << " exceeds IdType range";
   const bool has_data = aten::CSRHasData(mat);
   void* data_ptr = has_data ? mat.data->data : nullptr;
 
-  // The tiling block carries 32-bit fields; a seed set beyond uint32
-  // would silently truncate and corrupt every row boundary below.
-  CHECK(num_rows <= std::numeric_limits<uint32_t>::max())
-      << "fused sampling supports at most "
-      << std::numeric_limits<uint32_t>::max() << " seed rows, got " << num_rows;
-  CHECK(
-      mat.num_rows <=
-      static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
-      << "fused sampling supports at most "
-      << std::numeric_limits<uint32_t>::max() << " CSR rows, got "
-      << mat.num_rows;
   uint32_t tiling_data[kTilingHeaderWordsFused] = {
       static_cast<uint32_t>(num_rows),
       fanout,

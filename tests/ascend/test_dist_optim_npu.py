@@ -201,9 +201,49 @@ def worker_empty_grad(rank, world_size, device, kwargs):
         f"[Rank {rank}] emb changed despite empty gradient"
 
 
+def worker_embedding_checkpoint(rank, world_size, device, kwargs):
+    from dgl.ascend.hccl import create_range_partition
+
+    for size in (max(1, world_size - 1), world_size * 4 + 1):
+        for partition in (None, create_range_partition(size, world_size, device)[0]):
+            emb = NodeEmbedding(size, 3, "checkpoint", device=device, partition=partition)
+            assert torch.count_nonzero(emb.weight).item() == 0
+            values = torch.arange(size * 3, dtype=torch.float32).reshape(size, 3)
+            emb.all_set_embedding(values)
+            torch.testing.assert_close(emb.all_get_embedding(), values)
+            optimizer = SparseAdam([emb], lr=0.25)
+            # Fetch the same remote ID twice and leave the second lookup
+            # without a loss to exercise sparse optimizers' unused traces.
+            idx = torch.tensor([size - 1, size - 1], device=device)
+            out = emb(idx, device=device)
+            emb(idx, device=device)
+            torch.testing.assert_close(out.cpu(), values[idx.cpu()])
+            out.sum().backward()
+            optimizer.step()
+            updated = emb.all_get_embedding()
+            torch.testing.assert_close(updated[:-1], values[:-1])
+            assert (updated[-1] < values[-1]).all()
+            checkpoint = optimizer.state_dict()
+            for state in emb.optm_state:
+                state.zero_()
+            optimizer.load_state_dict(checkpoint)
+            after = optimizer.state_dict()
+            for old, restored in zip(checkpoint["state"][emb.name], after["state"][emb.name]):
+                torch.testing.assert_close(old, restored)
+
+    # Each owner spans two 4 MiB broadcasts. Uneven row counts exercise the
+    # last partial chunk and the reconstruction of interleaved global IDs.
+    rows, width = 1025 * world_size - 1, 1024
+    emb = NodeEmbedding(rows, width, "chunked_checkpoint", device=device)
+    values = torch.arange(rows * width, dtype=torch.float32).reshape(rows, width)
+    emb.all_set_embedding(values)
+    torch.testing.assert_close(emb.all_get_embedding(), values)
+
+
 # ─── Test suite ───────────────────────────────────────────────────
 
 TEST_SUITE = [
+    ("embedding_checkpoint", worker_embedding_checkpoint, {}),
     ("adagrad_step", worker_adagrad_step,
      {"num_embeddings": 100, "dim": 16, "lr": 0.1, "name": "t_adagrad"}),
     ("adam_step", worker_adam_step,

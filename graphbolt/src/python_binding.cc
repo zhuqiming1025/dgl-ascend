@@ -17,6 +17,7 @@
 #include "./feature_cache.h"
 #include "./index_select.h"
 #include "./io_uring.h"
+#include "./npu_ops.h"
 #include "./partitioned_cache_policy.h"
 #include "./random.h"
 #include "./utils.h"
@@ -204,9 +205,27 @@ TORCH_LIBRARY(graphbolt, m) {
   m.def("set_seed", &RandomEngine::SetManualSeed);
 #ifdef GRAPHBOLT_USE_CUDA
   m.def("set_max_uva_threads", &cuda::set_max_uva_threads);
-  m.def("rank_sort", &cuda::RankSort);
-  m.def("rank_sort_async", &cuda::RankSortAsync);
 #endif
+  m.def(
+      "rank_sort",
+      [](const std::vector<torch::Tensor>& nodes, int64_t rank, int64_t world) {
+#ifdef GRAPHBOLT_USE_CUDA
+        if (!nodes.empty() && nodes[0].is_cuda())
+          return cuda::RankSort(nodes, rank, world);
+#endif
+        return npu::RankSort(nodes, rank, world);
+      });
+  m.def(
+      "rank_sort_async",
+      [](const std::vector<torch::Tensor>& nodes, int64_t rank, int64_t world) {
+#ifdef GRAPHBOLT_USE_CUDA
+        if (!nodes.empty() && nodes[0].is_cuda())
+          return cuda::RankSortAsync(nodes, rank, world);
+#endif
+        TORCH_CHECK(!nodes.empty() && npu::OnNPU(nodes[0]));
+        return npu::Async(
+            nodes[0], [=] { return npu::RankSort(nodes, rank, world); });
+      });
 #ifdef HAS_IMPL_ABSTRACT_PYSTUB
   m.impl_abstract_pystub("dgl.graphbolt.base", "//dgl.graphbolt.base");
 #endif

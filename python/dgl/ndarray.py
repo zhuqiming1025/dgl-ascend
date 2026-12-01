@@ -89,6 +89,17 @@ def gpu(dev_id=0):
     return DGLContext(2, dev_id)
 
 
+def ascend_mapped_array(arr, device_id):
+    """Borrow a pinned CPU buffer for an AscendC kernel on the specified NPU.
+
+    Retain the view until the kernel completes. Its address is for kernel
+    access only. Use the source CPU array for host access and copies. All
+    concurrent mappings in this process use the same NPU. Release outstanding
+    views before requesting a mapping on another NPU from the same thread.
+    """
+    return _CAPI_DGLAscendMappedArray(arr, device_id)
+
+
 def array(arr, ctx=cpu(0)):
     """Create an array from source arr.
 

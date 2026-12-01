@@ -145,16 +145,27 @@ class TestSDDMMCsr(unittest.TestCase):
                 with self.subTest(op=op, idtype=idtype, mapped=mapped, targets=targets):
                     self.check(prepared, op)
 
-    def test_float16_is_unsupported(self):
-        for idtype in (torch.int32, torch.int64):
-            prepared = self.prepare(("u", "v"), ((13,), (13,)),
-                                    idtype=idtype, dtype=torch.float16)
+    def test_float16_operations(self):
+        for idtype, mapped, targets in itertools.product(
+                (torch.int32, torch.int64), (False, True),
+                itertools.product(TARGETS, repeat=2)):
+            prepared = self.prepare(targets, ((3, 1, 17), (1, 5, 17)),
+                                    idtype, mapped, dtype=torch.float16)
             for op, public in itertools.product(OPS, (False, True)):
-                with self.subTest(op=op, idtype=idtype, public=public):
-                    with self.assertRaisesRegex(
-                            dgl.DGLError, "SDDMMCsr does not support float16"):
-                        run_operator(prepared, op, public=public)
-                    type(self).checked_cases += 1
+                with self.subTest(op=op, idtype=idtype, public=public,
+                                  targets=targets, mapped=mapped):
+                    self.check(prepared, op, public)
+
+    def test_float16_dot_accumulates_before_rounding(self):
+        # Rounding either product to FP16 first would overflow.
+        prepared = self.prepare(("e", "e"), ((3,), (3,)), mapped=True,
+                                dtype=torch.float16)
+        for values, terms in ((prepared.lhs_cpu, (256., 1., -256.)),
+                              (prepared.rhs_cpu, (256., 1., 256.))):
+            values[:] = torch.tensor(terms, dtype=torch.float16)
+        prepared.lhs_npu = prepared.lhs_cpu.to(self.device)
+        prepared.rhs_npu = prepared.rhs_cpu.to(self.device)
+        self.check(prepared, "dot")
 
     def test_float64_special_values(self):
         tiny = torch.finfo(torch.float64).tiny

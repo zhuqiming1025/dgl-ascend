@@ -37,6 +37,7 @@ aclrtStream getCurrentAscendStream();
 
 #include "../array_op.h"
 #include "bfs_ws_layout.h"
+#include "bfs_sparse.h"
 
 #include <vector>
 
@@ -58,9 +59,7 @@ void BfsHostCheck(const CSRMatrix& csr, IdArray source, bool is_edge) {
       << "bfs_edges_frontiers: indptr and indices must share one dtype";
   const int64_t numRows = csr.num_rows;
   const int64_t nnz = csr.indices->shape[0];
-  CHECK(numRows < (int64_t{1} << 31) && nnz < (int64_t{1} << 31))
-      << "bfs_edges_frontiers: numRows/nnz must be < 2^31 "
-         "(int32 去重键实现边界)";
+  CHECK_EQ(csr.indptr.NumElements() - 1, numRows);
   const int64_t S = source->shape[0];
   CHECK(!(numRows == 0 && S > 0))
       << "bfs_edges_frontiers: source out of range (empty graph num_rows==0 "
@@ -212,6 +211,9 @@ Frontiers BFSEdgesFrontiersAscend(const CSRMatrix& csr, IdArray source) {
     return front;
   }
 
+  if (UseSparseBFS(numRows, nnz, S))
+    return SparseBFS(csr, source, /*edges=*/true);
+
   ASCEND_CALL(aclrtSetDevice(ctx.device_id));
   auto stream = dgl::runtime::getCurrentAscendStream();
 
@@ -238,6 +240,10 @@ Frontiers BFSEdgesFrontiersAscend(const CSRMatrix& csr, IdArray source) {
   ws.Allocate(wsBytes + 16);
   const bfscore::BfsWs wsLayout = bfscore::HsWorkspaceLayout(
       numRows, nnz, (int32_t)td.numBlocks, (int32_t)td.numChunksMax, elemSize);
+  if (td.tilingKey != 0) {
+    const size_t bytes = wsLayout.syncGm - wsLayout.visTag;
+    ASCEND_CALL(aclrtMemsetAsync((char*)ws.get() + wsLayout.visTag, bytes, 0, bytes, stream));
+  }
   // syncGm 区预清零：SoftSyncAll 屏障计数器必须 host 同流预清零
   ASCEND_CALL(aclrtMemsetAsync((char*)ws.get() + wsLayout.syncGm,
                                td.numBlocks * 32, 0, td.numBlocks * 32, stream));

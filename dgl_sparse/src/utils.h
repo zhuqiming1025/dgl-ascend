@@ -11,6 +11,7 @@
 // clang-format on
 
 #include <ATen/DLConvertor.h>
+#include <c10/core/impl/VirtualGuardImpl.h>
 #include <sparse/sparse_matrix.h>
 #include <torch/custom_class.h>
 #include <torch/script.h>
@@ -59,6 +60,10 @@ inline static runtime::NDArray TorchTensorToDGLArray(torch::Tensor tensor) {
   // original tensor is destroyed. CPU and CUDA paths do not need this.
   if (tensor.device().type() == c10::DeviceType::PrivateUse1) {
     tensor = tensor.clone();
+    // libdgl reads this storage on its ACL stream. Finish the torch_npu
+    // producer (including the clone) before exposing its pointer.
+    c10::impl::VirtualGuardImpl(tensor.device().type())
+        .getStream(tensor.device()).synchronize();
   }
   return runtime::DLPackConvert::FromDLPack(at::toDLPack(tensor));
 }

@@ -21,6 +21,7 @@
 #include "./expand_indptr.h"
 #include "./index_select.h"
 #include "./macro.h"
+#include "./npu_ops.h"
 #include "./random.h"
 #include "./shared_memory_helper.h"
 #include "./utils.h"
@@ -784,6 +785,11 @@ c10::intrusive_ptr<FusedSampledSubgraph> FusedCSCSamplingGraph::SampleNeighbors(
     torch::optional<torch::Tensor> probs_or_mask,
     torch::optional<torch::Tensor> random_seed,
     double seed2_contribution) const {
+  if (npu::OnNPU(indptr_) || (seeds && npu::OnNPU(*seeds))) {
+    return npu::Sample(
+        indptr_, indices_, seeds, fanouts, replace, layer, type_per_edge_,
+        probs_or_mask, random_seed, seed2_contribution);
+  }
   // If seeds does not have a value, then we expect all arguments to be resident
   // on the GPU. If seeds has a value, then we expect them to be accessible from
   // GPU. This is required for the dispatch to work when CUDA is not available.
@@ -881,6 +887,16 @@ FusedCSCSamplingGraph::SampleNeighborsAsync(
     torch::optional<torch::Tensor> probs_or_mask,
     torch::optional<torch::Tensor> random_seed,
     double seed2_contribution) const {
+  if (npu::OnNPU(indptr_)) {
+    auto self = c10::intrusive_ptr<FusedCSCSamplingGraph>::reclaim_copy(
+        const_cast<FusedCSCSamplingGraph*>(this));
+    return npu::Async(indptr_, [=] {
+      return self->SampleNeighbors(
+          seeds, seed_offsets, fanouts, replace, layer,
+          returning_indices_is_optional, probs_or_mask, random_seed,
+          seed2_contribution);
+    });
+  }
   return async(
       [=] {
         return this->SampleNeighbors(
@@ -908,6 +924,12 @@ FusedCSCSamplingGraph::TemporalSampleNeighbors(
   const auto node_timestamp = this->NodeAttribute(node_timestamp_attr_name);
   // 2. Get the timestamp attribute for edges of the graph
   const auto edge_timestamp = this->EdgeAttribute(edge_timestamp_attr_name);
+  if (npu::OnNPU(indptr_) || (seeds && npu::OnNPU(*seeds))) {
+    return npu::Sample(
+        indptr_, indices_, seeds, fanouts, replace, layer, type_per_edge_,
+        probs_or_mask, random_seed, seed2_contribution, seeds_timestamp,
+        seeds_pre_time_window, node_timestamp, edge_timestamp);
+  }
   // If seeds does not have a value, then we expect all arguments to be resident
   // on the GPU. If seeds has a value, then we expect them to be accessible from
   // GPU. This is required for the dispatch to work when CUDA is not available.

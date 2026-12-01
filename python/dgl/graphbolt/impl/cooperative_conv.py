@@ -77,6 +77,12 @@ class CooperativeConvFunction(torch.autograd.Function):
                 torch.split(out, counts_received[ntype]),
                 torch.split(typed_grad_output, counts_sent[ntype]),
             )
+            if out.device.type == "npu":
+                grad = out.new_zeros((seed_sizes[ntype],) + out.shape[1:])
+                outs[ntype] = grad.index_add_(
+                    0, seed_inverse_ids[ntype].long(), out
+                )
+                continue
             i = out.new_empty(2, out.shape[0], dtype=torch.int64)
             i[0] = seed_inverse_ids[ntype]  # src
             i[1] = torch.arange(

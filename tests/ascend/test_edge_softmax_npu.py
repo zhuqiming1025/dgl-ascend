@@ -208,6 +208,35 @@ def test_edge_softmax_backward(graph_name, graph_fn, num_heads, dtype, rtol, ato
 # Autograd consistency test (forward + backward chain)
 # ============================================================================
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+@pytest.mark.parametrize("width", [6, 99])
+@pytest.mark.parametrize("idtype", [torch.int32, torch.int64])
+def test_feature_dimensions_and_edge_order(dtype, width, idtype):
+    # CSC order differs from insertion order, including parallel edges.
+    dst = torch.tensor([2, 0, 2, 1, 0, 2, 2, 1, 0])
+    src = torch.tensor([1, 3, 0, 1, 0, 3, 3, 2, 2])
+    graph = dgl.graph((src, dst), num_nodes=5, idtype=idtype).to("npu:0")
+    gen = torch.Generator().manual_seed(573)
+    logits = (3 * torch.randn(len(src), 3, width // 3, 1,
+                              generator=gen, dtype=torch.float64)).to(dtype)
+    weights = torch.randn(logits.shape, generator=gen, dtype=torch.float64).to(dtype)
+    expected = torch.empty_like(logits)
+    gradient = torch.empty_like(logits)
+    for node in dst.unique():
+        mask = dst == node
+        probabilities = torch.softmax(logits[mask].double(), dim=0).to(dtype)
+        expected[mask] = probabilities
+        product = (probabilities * weights[mask]).double()
+        gradient[mask] = (product - probabilities.double() * product.sum(0)).to(dtype)
+    x = logits.to("npu:0").requires_grad_()
+    y = edge_softmax(graph, x)
+    y.backward(weights.to(x.device))
+    tol = {torch.float16: 0.002, torch.bfloat16: 0.012,
+           torch.float32: 2e-5, torch.float64: 3e-13}[dtype]
+    torch.testing.assert_close(y.detach().cpu(), expected, rtol=tol, atol=tol)
+    torch.testing.assert_close(x.grad.cpu(), gradient, rtol=tol, atol=tol)
+
+
 def test_edge_softmax_autograd_consistency():
     """端到端 autograd 测试: forward 输出经过乘法后反向，验证梯度链路完整。"""
     device = get_npu_device(0)
@@ -404,3 +433,85 @@ def test_edge_softmax_perf():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
+
+
+@pytest.mark.parametrize("fmt", ["coo", "csr", "csc"])
+@pytest.mark.parametrize("norm_by", ["src", "dst"])
+@pytest.mark.parametrize("idtype", [torch.int32, torch.int64])
+def test_edge_softmax_restricted_format(fmt, norm_by, idtype):
+    rel = ("a", "links", "b")
+    graph = dgl.heterograph(
+        {rel: ([1, 2, 2, 0, 3, 0, 2], [0, 2, 0, 1, 2, 1, 1])},
+        num_nodes_dict={"a": 5, "b": 3}, idtype=idtype)
+    device = get_npu_device(0)
+    npu = graph.formats(fmt).to(device)
+    generator = torch.Generator().manual_seed(491)
+    score = torch.randn(graph.num_edges(), 2, 3, generator=generator, requires_grad=True)
+    grad = torch.randn(score.shape, generator=generator)
+    npu_score = score.detach().to(device).requires_grad_()
+    expected = edge_softmax(graph, score, norm_by=norm_by)
+    actual = edge_softmax(npu, npu_score, norm_by=norm_by)
+    expected.backward(grad)
+    actual.backward(grad.to(device))
+    torch.testing.assert_close(actual.detach().cpu(), expected.detach(), atol=2e-6, rtol=1e-5)
+    torch.testing.assert_close(npu_score.grad.cpu(), score.grad, atol=2e-6, rtol=1e-5)
+    assert npu.formats() == {"created": [fmt], "not created": []}
+
+
+@pytest.mark.parametrize("layouts", [
+    ("coo", "coo", "coo"), ("csr", "csr", "csr"), ("csc", "csc", "csc"),
+    ("coo", "csc", "csr")])
+@pytest.mark.parametrize("norm_by", ["src", "dst"])
+def test_edge_softmax_hetero_restricted_formats(layouts, norm_by):
+    from dgl import heterograph_index
+
+    topology = {
+        ("a", "left", "b"): ([1, 0, 2, 0], [0, 2, 0, 1]),
+        ("a", "right", "b"): ([2, 1, 0, 2, 2], [1, 0, 1, 0, 1]),
+        ("b", "back", "a"): ([1, 0, 1, 0], [3, 1, 3, 2]),
+    }
+    sizes = {"a": 4, "b": 3}
+    graph = dgl.heterograph(topology, num_nodes_dict=sizes)
+    meta, ntypes, etypes, relations = heterograph_index.create_metagraph_index(sizes, topology)
+    # Compose the restricted relations directly so formats can differ per relation.
+    parts = [dgl.heterograph({rel: topology[rel]}, num_nodes_dict=sizes).formats(fmt)._graph
+             for rel, fmt in zip(relations, layouts)]
+    node_counts = dgl.utils.toindex([sizes[ntype] for ntype in ntypes], "int64")
+    idx = heterograph_index.create_heterograph_from_relations(meta, parts, node_counts)
+    device = get_npu_device(0)
+    npu = dgl.DGLGraph(idx, ntypes, etypes).to(device)
+    rng = torch.Generator().manual_seed(138)
+    score = {rel: torch.randn(graph.num_edges(rel), 2, generator=rng, requires_grad=True)
+             for rel in relations}
+    grads = {rel: torch.randn(score[rel].shape, generator=rng) for rel in relations}
+    npu_score = {rel: s.detach().to(device).requires_grad_() for rel, s in score.items()}
+    expected = edge_softmax(graph, score, norm_by=norm_by)
+    actual = edge_softmax(npu, npu_score, norm_by=norm_by)
+    torch.autograd.backward([expected[r] for r in relations], [grads[r] for r in relations])
+    torch.autograd.backward([actual[r] for r in relations], [grads[r].to(device) for r in relations])
+    for rel, fmt in zip(relations, layouts):
+        torch.testing.assert_close(actual[rel].detach().cpu(), expected[rel].detach(), atol=2e-6, rtol=1e-5)
+        torch.testing.assert_close(npu_score[rel].grad.cpu(), score[rel].grad, atol=2e-6, rtol=1e-5)
+        assert npu[rel].formats() == {"created": [fmt], "not created": []}
+
+
+@pytest.mark.parametrize("fmt", ["coo", "csr", "csc"])
+@pytest.mark.parametrize("norm_by", ["src", "dst"])
+def test_edge_softmax_selected_eids_in_restricted_graph(fmt, norm_by):
+    # Edge IDs disagree with row-major order and the request repeats one EID.
+    graph = dgl.graph(([3, 1, 0, 3, 1, 1, 0], [1, 0, 2, 0, 2, 0, 1]), num_nodes=4)
+    device = get_npu_device(0)
+    restricted = graph.formats(fmt).to(device)
+    rng = torch.Generator().manual_seed(109)
+    for requested in ([5, 3, 1, 5, 2], []):
+        eids = torch.tensor(requested, dtype=graph.idtype)
+        score = torch.randn(len(requested), 3, generator=rng, requires_grad=True)
+        grad = torch.randn(score.shape, generator=rng)
+        device_score = score.detach().to(device).requires_grad_()
+        expected = edge_softmax(graph, score, eids=eids, norm_by=norm_by)
+        actual = edge_softmax(restricted, device_score, eids=eids.to(device), norm_by=norm_by)
+        expected.backward(grad)
+        actual.backward(grad.to(device))
+        torch.testing.assert_close(actual.detach().cpu(), expected.detach(), atol=2e-6, rtol=1e-5)
+        torch.testing.assert_close(device_score.grad.cpu(), score.grad, atol=2e-6, rtol=1e-5)
+    assert restricted.formats() == {"created": [fmt], "not created": []}

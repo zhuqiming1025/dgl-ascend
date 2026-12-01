@@ -1,51 +1,6 @@
-/*
- * @file src/array/ascend/segment_reduce_grad_hetero_kernel.cpp
- * @brief Ascend C device kernel for UpdateGradMinMax_hetero (backward phase
- *        of segment min/max reduce: conditional atomic scatter-add).
- *
- * Math (matches CUDA segment_reduce.cuh:184-225 / CPU segment_reduce.h:116):
- *   UpdateGradMinMax_hetero:
- *       out[idx[r,c], c] += feat[r,c]   when idx_etype[r,c] == type   (atomic +=)
- *
- * The kernel is a scatter-write operator on GM, implemented with the
- * SIMD / MemBase paradigm (same as segment_reduce_grad_kernel.cpp):
- *   - multi-core split over N (feat rows); blockDim = min(N, 40) set on host;
- *   - TPipe + TQue<VECIN,2> double-buffer for feat MTE2 load;
- *   - TBuf<VECCALC> for idx/idx_etype (per-batch MTE2 preload) and for a
- *     32-byte aligned single-element scratch buffer;
- *   - DataCopyPad for every GM<->UB transfer (non-aligned friendly).
- *
- * Core design: single-element scatter write through a
- * 32-byte aligned scratchBuf (same approach as BackwardSegmentCmp in
- * segment_reduce_grad_kernel.cpp).  Each emitted element is staged as:
- *     GetValue(feat) -> SetValue(scratchBuf[0]) -> DataCopyPad(GM, scratchBuf, blockLen=4)
- *
- * Synchronization (same structure as BackwardSegmentCmp, adapted for the
- * conditional atomic-add path):
- *   1. Per batch: feat/idx/idx_etype are MTE2-loaded.  The scalar loop reads
- *      them via GetValue (S pipe).  A PipeBarrier<PIPE_MTE2> after the loads
- *      provides the MTE2->S dependency (idx/idx_etype live in TBuf without
- *      EnQue/DeQue, and GetValue on featBuf is an S-pipe read that DeQue's
- *      MTE2->V sync does not cover).
- *   2. Per emitted element: SetValue(scratchBuf[0]) [S] -> DataCopyPad(GM,
- *      scratchBuf) [MTE3] is an S->MTE3 dependency, and consecutive elements
- *      reuse scratchBuf[0] so there is also a WAR MTE3->S dependency.  These
- *      are synchronised with SetFlag/WaitFlag<HardEvent::S_MTE3> (S->MTE3)
- *      and SetFlag/WaitFlag<HardEvent::MTE3_S> (MTE3->S), the documented
- *      pattern for "DataCopy must wait for SetValue" (see SetFlag-WaitFlag
- *      doc).
- *   3. Before FreeTensor: PipeBarrier<PIPE_ALL> for multi-queue convergence
- *      (MTE3 writes + S done -> MTE2 buffer reuse), matching scatter_add.
- *   4. UpdateGradMinMax_hetero wraps the whole loop in SetAtomicAdd<float>() /
- *      SetAtomicNone() (drained by a terminal PipeBarrier<PIPE_ALL>) so the
- *      element-level DataCopyPad writes perform atomic += on GM.
- *
- * idx/idx_etype are unified to uint32_t inside the kernel; int64 inputs are
- * narrowed to int32 on the host (CopyTo(CPU)+AsNumBits(32)+CopyTo(NPU), a
- * width-preserving reinterpret, not a truncation), identical to
- * segment_reduce_grad.cc.
- */
-#include "kernel_operator.h"
+// Conditional FP32 scatter-add. Adjacent winning features for the same
+// destination row form a contiguous atomic DMA transfer.
+#include "feature_tile.h"
 
 namespace {
 constexpr uint32_t BUFFER_NUM = 2;
@@ -111,11 +66,7 @@ class KernelUpdateGradMinMaxHetero {
     pipe.InitBuffer(idxEtypeBuf, this->batchItems * rowAlignedBytes);
     pipe.InitBuffer(scratchBuf, SCRATCH_BYTES);
 
-    // Per-element S<->MTE3 ping-pong events for scratchBuf reuse.
-    evSMte3_ = static_cast<int32_t>(
-        pipe.AllocEventID<AscendC::HardEvent::S_MTE3>());
-    evMte3S_ = static_cast<int32_t>(
-        pipe.AllocEventID<AscendC::HardEvent::MTE3_S>());
+
   }
 
   __aicore__ inline void Process() {
@@ -137,8 +88,7 @@ class KernelUpdateGradMinMaxHetero {
     AscendC::PipeBarrier<PIPE_ALL>();
     AscendC::SetAtomicNone();
 
-    pipe.ReleaseEventID<AscendC::HardEvent::S_MTE3>(evSMte3_);
-    pipe.ReleaseEventID<AscendC::HardEvent::MTE3_S>(evMte3S_);
+
   }
 
  private:
@@ -166,37 +116,40 @@ class KernelUpdateGradMinMaxHetero {
     featQueue.EnQue(featBatch);
     AscendC::LocalTensor<float> featBuf = featQueue.DeQue<float>();
 
-    // MTE2->S: ensure feat/idx/idx_etype loads complete before scalar GetValue.
-    // (DeQue only covers MTE2->V; idx/idx_etype are in TBuf without EnQue, and
-    // GetValue is an S-pipe read of featBuf.)
-    AscendC::PipeBarrier<PIPE_MTE2>();
-
-    AscendC::LocalTensor<float> scratch = scratchBuf.Get<float>();
-    AscendC::DataCopyExtParams outParams = {1, sizeof(float), 0, 0, 0};
-
+    namespace ft = dgl::ascend::feature;
+    using AscendC::HardEvent;
+    ft::Fence<HardEvent::MTE2_S>();
+    ft::Fence<HardEvent::MTE2_MTE3>();
+    auto scratch = scratchBuf.Get<float>();
+    constexpr uint32_t block = BYTE_ALIGN / sizeof(float);
     for (uint32_t i = 0; i < itemCount; ++i) {
-      uint32_t rowBase = i * this->rowAlignedElems;
-      for (uint32_t col = 0; col < this->featDim; ++col) {
-        uint32_t etypeVal = idxEtypeLocal.GetValue(rowBase + col);
-        if (etypeVal == this->type) {
-          uint32_t writeRow = idxLocal.GetValue(rowBase + col);
-          float val = featBuf.GetValue(rowBase + col);
-          scratch.SetValue(0, val);
-          // S->MTE3: DataCopyPad must wait for SetValue to land in scratchBuf.
-          AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(evSMte3_);
-          AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(evSMte3_);
-          AscendC::DataCopyPad<float>(
-              outputGm[writeRow * this->featDim + col], scratch, outParams);
-          // MTE3->S: next iteration's SetValue must wait for the MTE3 read of
-          // scratchBuf[0] to finish (WAR hazard on the reused scratch slot).
-          AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(evMte3S_);
-          AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(evMte3S_);
+      const uint32_t rowBase = i * rowAlignedElems;
+      for (uint32_t col = 0; col < featDim;) {
+        uint32_t first = col++;
+        if (idxEtypeLocal.GetValue(rowBase + first) != type) continue;
+        const uint32_t dest = idxLocal.GetValue(rowBase + first);
+        if (dest >= M) continue;
+        while (col < featDim && idxEtypeLocal.GetValue(rowBase + col) == type &&
+               idxLocal.GetValue(rowBase + col) == dest) ++col;
+        // MTE3 requires a block-aligned UB source. Stage just the unaligned
+        // prefix, then transfer the rest directly from the preloaded row.
+        if (first % block) {
+          const uint32_t align = block - first % block;
+          const uint32_t n = col - first < align ? col - first : align;
+          const AscendC::DataCopyExtParams cp{1, n * 4, 0, 0, 0};
+          AscendC::DataCopyPad(scratch, featGm[(row + i) * featDim + first], cp,
+                               AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0});
+          ft::Fence<HardEvent::MTE2_MTE3>();
+          AscendC::DataCopyPad(outputGm[dest * featDim + first], scratch, cp);
+          ft::Fence<HardEvent::MTE3_MTE2>();
+          first += n;
         }
+        if (first != col)
+          AscendC::DataCopyPad(outputGm[dest * featDim + first], featBuf[rowBase + first],
+                               AscendC::DataCopyExtParams{1, (col - first) * 4, 0, 0, 0});
       }
     }
 
-    // Multi-queue convergence before FreeTensor (S done, MTE3 drained ->
-    // MTE2 buffer reuse).  Matches scatter_add.
     AscendC::PipeBarrier<PIPE_ALL>();
     featQueue.FreeTensor(featBuf);
   }
@@ -211,8 +164,6 @@ class KernelUpdateGradMinMaxHetero {
   AscendC::GlobalTensor<uint32_t> idxEtypeGm;
   AscendC::GlobalTensor<float> featGm;
   AscendC::GlobalTensor<float> outputGm;
-  int32_t evSMte3_;  // S -> MTE3 event for scratchBuf SetValue->DataCopyPad.
-  int32_t evMte3S_;  // MTE3 -> S event for scratchBuf WAR reuse.
   uint32_t N;
   uint32_t M;
   uint32_t featDim;

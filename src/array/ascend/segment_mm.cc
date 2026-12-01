@@ -1,6 +1,7 @@
 #include <dgl/array.h>
 #include <dgl/runtime/device_api.h>
 #include "../kernel_decl.h"
+#include "grouped_mm.h"
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -248,86 +249,57 @@ void SegmentMMBackwardB(
 
 #ifdef DGL_USE_ASCEND
 
-// ---- SegmentMM Ascend specializations (int32/int64 x float32) ----
-template <>
-void SegmentMM<kDGLAscend, int32_t, float>(
-    const NDArray A, const NDArray B, NDArray C, const NDArray seglen_A,
-    bool a_trans, bool b_trans) {
-  SegmentMMAscend<int32_t, float>(A, B, C, seglen_A, a_trans, b_trans);
+// CPU segment lengths are the public DGL convention. In that case the existing
+// FP32 Cube implementation can launch a matrix product for each relation.
+template <typename Id>
+bool CanUseSegmentCube(NDArray a, NDArray b, NDArray c, NDArray lens) {
+  CHECK(a->dtype == b->dtype && a->dtype == c->dtype);
+  CHECK(a->ctx == b->ctx && a->ctx == c->ctx);
+  if (lens->ctx.device_type != kDGLCPU) return false;
+  int64_t total = 0;
+  bool fits = true;
+  auto lengths = lens.Ptr<Id>();
+  for (int64_t i = 0; i < lens.NumElements(); ++i) {
+    CHECK_GE(lengths[i], 0);
+    CHECK_LE(lengths[i], a->shape[0] - total);
+    total += lengths[i];
+    fits &= static_cast<uint64_t>(lengths[i]) <= UINT32_MAX;
+  }
+  CHECK_EQ(total, a->shape[0]);
+  // Nd2Nz uses 16-bit source row strides. Keep wider layouts on AIV.
+  return fits && a->shape[1] <= UINT16_MAX && c->shape[c->ndim - 1] <= UINT16_MAX;
 }
 
-template <>
-void SegmentMM<kDGLAscend, int64_t, float>(
-    const NDArray A, const NDArray B, NDArray C, const NDArray seglen_A,
-    bool a_trans, bool b_trans) {
-  SegmentMMAscend<int64_t, float>(A, B, C, seglen_A, a_trans, b_trans);
-}
-
-// half / double: not supported on Ascend in this version (design §1).
-template <>
-void SegmentMM<kDGLAscend, int32_t, uint16_t>(
-    const NDArray A, const NDArray B, NDArray C, const NDArray seglen_A,
-    bool a_trans, bool b_trans) {
-  LOG(FATAL) << "SegmentMM on Ascend: half precision not supported yet.";
-}
-
-template <>
-void SegmentMM<kDGLAscend, int64_t, uint16_t>(
-    const NDArray A, const NDArray B, NDArray C, const NDArray seglen_A,
-    bool a_trans, bool b_trans) {
-  LOG(FATAL) << "SegmentMM on Ascend: half precision not supported yet.";
-}
-
-template <>
-void SegmentMM<kDGLAscend, int32_t, double>(
-    const NDArray A, const NDArray B, NDArray C, const NDArray seglen_A,
-    bool a_trans, bool b_trans) {
-  LOG(FATAL) << "SegmentMM on Ascend: double precision not supported yet.";
-}
-
-template <>
-void SegmentMM<kDGLAscend, int64_t, double>(
-    const NDArray A, const NDArray B, NDArray C, const NDArray seglen_A,
-    bool a_trans, bool b_trans) {
-  LOG(FATAL) << "SegmentMM on Ascend: double precision not supported yet.";
-}
-
-// ---- SegmentMMBackwardB Ascend specializations ----
-template <>
-void SegmentMMBackwardB<kDGLAscend, int32_t, float>(
-    const NDArray A, const NDArray dC, NDArray dB, const NDArray seglen) {
-  SegmentMMBackwardBAscend<int32_t, float>(A, dC, dB, seglen);
-}
-
-template <>
-void SegmentMMBackwardB<kDGLAscend, int64_t, float>(
-    const NDArray A, const NDArray dC, NDArray dB, const NDArray seglen) {
-  SegmentMMBackwardBAscend<int64_t, float>(A, dC, dB, seglen);
-}
-
-template <>
-void SegmentMMBackwardB<kDGLAscend, int32_t, uint16_t>(
-    const NDArray A, const NDArray dC, NDArray dB, const NDArray seglen) {
-  LOG(FATAL) << "SegmentMMBackwardB on Ascend: half precision not supported yet.";
-}
-
-template <>
-void SegmentMMBackwardB<kDGLAscend, int64_t, uint16_t>(
-    const NDArray A, const NDArray dC, NDArray dB, const NDArray seglen) {
-  LOG(FATAL) << "SegmentMMBackwardB on Ascend: half precision not supported yet.";
-}
-
-template <>
-void SegmentMMBackwardB<kDGLAscend, int32_t, double>(
-    const NDArray A, const NDArray dC, NDArray dB, const NDArray seglen) {
-  LOG(FATAL) << "SegmentMMBackwardB on Ascend: double precision not supported yet.";
-}
-
-template <>
-void SegmentMMBackwardB<kDGLAscend, int64_t, double>(
-    const NDArray A, const NDArray dC, NDArray dB, const NDArray seglen) {
-  LOG(FATAL) << "SegmentMMBackwardB on Ascend: double precision not supported yet.";
-}
+#define SEGMENT_IMPL(Index, Feature)                                             \
+  template <>                                                                    \
+  void SegmentMM<kDGLAscend, Index, Feature>(                                    \
+      NDArray a, NDArray b, NDArray c, NDArray lens, bool at, bool bt) {          \
+    CHECK(!at);                                                                  \
+    CHECK_EQ(c->ndim, 2);                                                        \
+    CHECK_EQ(c->shape[0], a->shape[0]);                                          \
+    CHECK_EQ(c->shape[1], b->shape[bt ? 1 : 2]);                                 \
+    if (std::is_same<Feature, float>::value && CanUseSegmentCube<Index>(a, b, c, lens)) \
+      SegmentMMAscend<Index, float>(a, b, c, lens, at, bt);                      \
+    else ascend::GroupedSegmentMM(a, b, c, lens, bt, false);                     \
+  }                                                                              \
+  template <>                                                                    \
+  void SegmentMMBackwardB<kDGLAscend, Index, Feature>(                           \
+      NDArray a, NDArray dc, NDArray db, NDArray lens) {                          \
+    CHECK_EQ(db->ndim, 3);                                                       \
+    CHECK_EQ(db->shape[0], lens.NumElements());                                  \
+    CHECK_EQ(db->shape[1], a->shape[1]);                                         \
+    CHECK_EQ(db->shape[2], dc->shape[1]);                                        \
+    if (std::is_same<Feature, float>::value && CanUseSegmentCube<Index>(a, dc, db, lens)) \
+      SegmentMMBackwardBAscend<Index, float>(a, dc, db, lens);                   \
+    else ascend::GroupedSegmentMM(a, dc, db, lens, false, true);                 \
+  }
+SEGMENT_IMPL(int32_t, float)
+SEGMENT_IMPL(int64_t, float)
+SEGMENT_IMPL(int32_t, uint16_t)
+SEGMENT_IMPL(int64_t, uint16_t)
+SEGMENT_IMPL(int32_t, double)
+SEGMENT_IMPL(int64_t, double)
+#undef SEGMENT_IMPL
 
 #endif  // DGL_USE_ASCEND
 

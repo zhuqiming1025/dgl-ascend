@@ -225,22 +225,22 @@ class TestSDDMMCsrAdd(unittest.TestCase):
                                         expected.view(torch.int64)[finite]))
             type(self).checked_cases += 1
 
-    def test_default_graph_prefers_available_csr(self):
+    def test_add_preserves_materialized_formats(self):
         lhs = torch.arange(9, dtype=torch.float32).reshape(3, 3)
         rhs = torch.arange(9, dtype=torch.float32).reshape(3, 3) / 2
-        for formats in ("default", "all", "coo"):
+        for formats in ("default", "all", "csr", "coo"):
             with self.subTest(formats=formats):
                 graph = dgl.graph(([2, 0, 2, 1], [0, 1, 1, 2]), num_nodes=3)
                 if formats == "all":
                     graph.create_formats_()
-                elif formats == "coo":
-                    graph = graph.formats("coo")
+                elif formats in ("csr", "coo"):
+                    graph = graph.formats(formats)
                 graph = graph.to(self.device)
+                created = graph.formats()["created"]
                 actual = dgl.ops.u_add_v(
                     graph, lhs.to(self.device), rhs.to(self.device)).cpu()
                 torch.testing.assert_close(actual, lhs[[2, 0, 2, 1]] + rhs[[0, 1, 1, 2]])
-                if formats != "coo":
-                    self.assertIn("csr", graph.formats()["created"])
+                self.assertEqual(graph.formats()["created"], created)
                 type(self).checked_cases += 1
 
 

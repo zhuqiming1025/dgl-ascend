@@ -423,10 +423,7 @@ SampleNeighborsFused(
     // (std::sort + binary_search), so round-trip the sampled outputs to
     // the CPU when the graph lives on NPU (spmm fallback precedent).
     DGLContext cpu_ctx{kDGLCPU, 0};
-    const bool exclude_on_npu =
-        !sampled_graphs.empty() &&
-        sampled_graphs[0].indptr.defined() &&
-        sampled_graphs[0].indptr->ctx.device_type == kDGLAscend;
+    const bool exclude_on_npu = ctx.device_type == kDGLAscend;
     if (exclude_on_npu) {
       std::vector<CSRMatrix> cpu_graphs;
       std::vector<IdArray> cpu_edges, cpu_coo_rows;
@@ -586,7 +583,7 @@ SampleNeighborsFused(
     num_nodes_per_type[i] = new_nodes_vec[i].size();
     num_nodes_per_type[hg->NumVertexTypes() + i] = nodes[i]->shape[0];
     induced_vertices.push_back(
-        VecToIdArray(new_nodes_vec[i], sizeof(IdType) * 8));
+        VecToIdArray(new_nodes_vec[i], sizeof(IdType) * 8, ctx));
   }
 
   std::vector<HeteroGraphPtr> subrels(hg->NumEdgeTypes());
@@ -686,8 +683,8 @@ HeteroSubgraph SampleNeighborsEType(
   if (num_nodes == 0 || (same_fanout && fanout_value == 0)) {
     subrels[etype] = UnitGraph::Empty(
         1, hg->NumVertices(src_vtype), hg->NumVertices(dst_vtype),
-        hg->DataType(), hg->Context());
-    induced_edges[etype] = aten::NullArray();
+        hg->DataType(), nodes->ctx);
+    induced_edges[etype] = aten::NullArray(hg->DataType(), nodes->ctx);
   } else {
     COOMatrix sampled_coo;
     // sample from graph
@@ -763,8 +760,8 @@ HeteroSubgraph SampleNeighborsTopk(
       subrels[etype] = UnitGraph::Empty(
           hg->GetRelationGraph(etype)->NumVertexTypes(),
           hg->NumVertices(src_vtype), hg->NumVertices(dst_vtype),
-          hg->DataType(), hg->Context());
-      induced_edges[etype] = aten::NullArray();
+          hg->DataType(), nodes_ntype->ctx);
+      induced_edges[etype] = aten::NullArray(hg->DataType(), nodes_ntype->ctx);
     } else {
       // sample from one relation graph
       auto req_fmt = (dir == EdgeDir::kOut) ? CSR_CODE : CSC_CODE;
@@ -842,9 +839,8 @@ HeteroSubgraph SampleNeighborsBiased(
     subrel = UnitGraph::Empty(
         hg->GetRelationGraph(etype)->NumVertexTypes(),
         hg->NumVertices(src_vtype), hg->NumVertices(dst_vtype), hg->DataType(),
-        hg->Context());
-    induced_edges =
-        aten::NullArray(hg->DataType(), hg->Context());
+        nodes->ctx);
+    induced_edges = aten::NullArray(hg->DataType(), nodes->ctx);
   } else {
     // sample from one relation graph
     const auto req_fmt = (dir == EdgeDir::kOut) ? CSR_CODE : CSC_CODE;

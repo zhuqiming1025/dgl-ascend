@@ -70,8 +70,12 @@ NDArray DLPackConvert::FromDLPack(DLManagedTensor* tensor) {
 }
 
 void DLPackConvert::DLPackDeleter(NDArray::Container* ptr) {
+#if defined(DGL_USE_ASCEND) && !defined(DGL_USE_CUDA)
+  if (ptr->dl_tensor.ctx.device_type == kDGLCPU) NDArray::UnpinContainer(ptr);
+#else
   // if the array is pinned by dgl, unpin it before freeing
   if (ptr->pinned_by_dgl_) NDArray::UnpinContainer(ptr);
+#endif
   DLManagedTensor* tensor = static_cast<DLManagedTensor*>(ptr->manager_ctx);
   if (tensor->deleter != nullptr) {
     (*tensor->deleter)(tensor);

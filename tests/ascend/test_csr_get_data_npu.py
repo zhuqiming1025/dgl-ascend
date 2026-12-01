@@ -34,6 +34,21 @@ def test_csr_get_data_basic():
     assert len(eid) == 2
 
 
+def test_csr_mask_preserves_float64_and_edge_order():
+    device, _ = _setup()
+    if device is None:
+        return
+    # CSR groups these input edges by row, changing their storage order.
+    graph = dgl.graph(([2, 0, 1], [1, 2, 0]), num_nodes=3).formats("csr")
+    query = dgl.graph(([0, 0, 2], [2, 1, 1]), num_nodes=3)
+    weights = torch.tensor([1.0 + 2.0 ** -44, -7.5, 19.0], dtype=torch.float64)
+    got = dgl.backend.csrmask(
+        graph.to(device)._graph, weights.to(device), query.to(device)._graph
+    )
+    expected = torch.tensor([-7.5, 0.0, 1.0 + 2.0 ** -44], dtype=torch.float64)
+    assert torch.equal(got.cpu(), expected)
+
+
 def test_csr_get_data_via_update_all():
     """Indirect test: use adjacency for message passing (exercises CSR)."""
     device, cpu = _setup()

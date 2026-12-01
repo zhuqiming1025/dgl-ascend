@@ -5,6 +5,7 @@ Exercises the Ascend CSRSliceRows kernel: extracts a subset of rows from a
 CSR matrix, returning a new CSR with renumbered rows. Supports both
 continuous range and arbitrary row-id-array selection.
 """
+import pytest
 import torch
 import dgl
 
@@ -120,6 +121,47 @@ def test_slice_reverse_order():
     sub_cpu = g_cpu.subgraph(rows)
     _check("reverse_edges_src", sub_npu.edges()[0], sub_cpu.edges()[0])
     _check("reverse_edges_dst", sub_npu.edges()[1], sub_cpu.edges()[1])
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_out_edges_repeated_hub_and_empty_rows(dtype, explicit):
+    device, _ = _setup()
+    if device is None:
+        pytest.skip("Ascend NPU required")
+    nodes, degree = 1_000_003, 2053
+    ptr = torch.zeros(nodes + 1, dtype=dtype)
+    ptr[2:nodes] = degree
+    ptr[-1] = degree + 1
+    col = torch.arange(degree + 1, dtype=dtype).remainder(17)
+    eid = (torch.arange(degree, -1, -1, dtype=dtype) if explicit
+           else torch.empty(0, dtype=dtype))
+    graph = dgl.graph(("csr", (ptr, col, eid)), num_nodes=nodes,
+                      idtype=dtype).formats("csr")
+    npu = graph.to(device)
+    for selected in ([nodes - 1] + [1, 0, 75] * 12 + [1], [0, 75], []):
+        rows = torch.tensor(selected, dtype=dtype)
+        expected = graph.out_edges(rows, form="all")
+        actual = npu.out_edges(rows.to(device), form="all")
+        for result, reference in zip(actual, expected):
+            assert result.device.type == "npu"
+            assert torch.equal(result.cpu(), reference)
+    with pytest.raises(dgl.DGLError, match="out of bounds"):
+        npu._graph.out_edges(0, torch.tensor([1, nodes], device=device, dtype=dtype))
+
+
+def test_out_edges_repeated_hub_int32_overflow():
+    device, _ = _setup()
+    if device is None:
+        pytest.skip("Ascend NPU required")
+    degree = 50000
+    graph = dgl.graph(("csr", (torch.tensor([0, degree, degree], dtype=torch.int32),
+                               torch.ones(degree, dtype=torch.int32),
+                               torch.empty(0, dtype=torch.int32))),
+                      num_nodes=2, idtype=torch.int32).formats("csr").to(device)
+    rows = torch.zeros(degree, dtype=torch.int32, device=device)
+    with pytest.raises(dgl.DGLError, match="selected edge count exceeds ID dtype"):
+        graph.out_edges(rows, form="all")
 
 
 if __name__ == "__main__":

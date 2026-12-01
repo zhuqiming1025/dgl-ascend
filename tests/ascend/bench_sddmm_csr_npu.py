@@ -142,9 +142,8 @@ def check_accuracy(prepared, op, actual=None):
                   if op == "copy_rhs" else
                   tuple(torch.broadcast_shapes(case.lhs_shape, case.rhs_shape)))
     chunk_edges = max(1, (1 << 20) // math.prod(full_shape))
-    is_double = actual.dtype == torch.float64
-    rtol = 1e-12 if is_double else 2e-5
-    atol = 1e-12 if is_double else 2e-5
+    tolerance = {torch.float16: 1e-3, torch.float32: 2e-5, torch.float64: 1e-12}
+    rtol = atol = tolerance[actual.dtype]
     if op == "dot":
         atol *= max(1.0, math.sqrt(case.lhs_shape[-1]))
     if op in ("copy_lhs", "copy_rhs"):
@@ -168,7 +167,9 @@ def check_accuracy(prepared, op, actual=None):
         elif op == "copy_rhs":
             expected = rhs
         elif op == "dot":
-            expected = (lhs * rhs).sum(dim=-1, keepdim=True)
+            if lhs.dtype == torch.float16:
+                lhs, rhs = lhs.float(), rhs.float()
+            expected = (lhs * rhs).sum(dim=-1, keepdim=True).to(actual.dtype)
         else:
             expected = {"add": torch.add, "sub": torch.sub,
                         "mul": torch.mul, "div": torch.div}[op](lhs, rhs)

@@ -822,8 +822,8 @@ class DataLoader(torch.utils.data.DataLoader):
         PyTorch device object (e.g., ``torch.device``).
 
         By default this value is None. If :attr:`use_uva` is True, MFGs and graphs will
-        generated in torch.cuda.current_device(), otherwise generated in the same device
-        of :attr:`g`.
+        be generated on the device holding accelerator indices or the current accelerator.
+        With UVA disabled, the default is the device of :attr:`g`.
     use_ddp : boolean, optional
         If True, tells the DataLoader to split the training set for each
         participating process appropriately using
@@ -1023,7 +1023,14 @@ class DataLoader(torch.utils.data.DataLoader):
 
         if device is None:
             if use_uva:
-                device = torch.cuda.current_device()
+                if torch.device(indices_device).type in ("npu", "cuda"):
+                    device = indices_device
+                elif torch.cuda.is_available():
+                    device = torch.device("cuda", torch.cuda.current_device())
+                elif hasattr(torch, "npu") and torch.npu.is_available():
+                    device = torch.device("npu", torch.npu.current_device())
+                else:
+                    raise ValueError("UVA sampling requires an available CUDA or Ascend device.")
             else:
                 device = self.graph.device
         self.device = _get_device(device)
@@ -1044,7 +1051,11 @@ class DataLoader(torch.utils.data.DataLoader):
                 # Create all the formats and pin the features - custom GraphStorages
                 # will need to do that themselves.
                 self.graph.create_formats_()
-                self.graph.pin_memory_()
+                if self.device.type == "npu":
+                    with torch.npu.device(self.device):
+                        self.graph.pin_memory_()
+                else:
+                    self.graph.pin_memory_()
             else:
                 if self.graph.device != indices_device:
                     raise ValueError(

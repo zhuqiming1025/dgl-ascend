@@ -140,9 +140,14 @@ def reference_outputs(prepared, op):
             rank = max(lhs.ndim, rhs.ndim)
             lhs = lhs.reshape((len(lhs),) + (1,) * (rank - lhs.ndim) + tuple(lhs.shape[1:]))
             rhs = rhs.reshape((len(rhs),) + (1,) * (rank - rhs.ndim) + tuple(rhs.shape[1:]))
-            result = ((lhs * rhs).sum(-1, keepdim=True) if op == "dot" else
-                      {"add": torch.add, "sub": torch.sub,
-                       "mul": torch.mul, "div": torch.div}[op](lhs, rhs))
+            if op == "dot":
+                dtype = lhs.dtype
+                if dtype == torch.float16:
+                    lhs, rhs = lhs.float(), rhs.float()
+                result = (lhs * rhs).sum(-1, keepdim=True).to(dtype)
+            else:
+                result = {"add": torch.add, "sub": torch.sub,
+                          "mul": torch.mul, "div": torch.div}[op](lhs, rhs)
         if all(scalar):
             result = result.squeeze(-1)
         ordered = torch.empty_like(result)
@@ -173,6 +178,8 @@ class TestSDDMMCsrHetero(unittest.TestCase):
         self.assertEqual(len(actual), len(expected))
         for result, reference in zip(actual, expected):
             tolerance = 1e-12 if reference.dtype == torch.float64 else 2e-5
+            if reference.dtype == torch.float16:
+                tolerance = 1e-3
             atol = tolerance
             if op == "dot":
                 atol *= math.sqrt(max(value.shape[-1] if value.ndim > 1 else 1
@@ -196,16 +203,17 @@ class TestSDDMMCsrHetero(unittest.TestCase):
                     self.check(prepared, op)
             self.assertEqual(prepared.graph.formats()["created"], ["csr"])
 
-    def test_float16_is_unsupported(self):
-        for idtype in (torch.int32, torch.int64):
-            prepared = prepare_hetero(self.device, idtype=idtype,
-                                      dtype=torch.float16)
+    def test_float16_operations(self):
+        layouts = [((9,), (9,)), ((3, 1, 17), (1, 5, 17)), ((2, 65), (1, 65))]
+        for idtype, all_empty in itertools.product(
+                (torch.int32, torch.int64), (False, True)):
+            prepared = prepare_hetero(self.device, layouts=layouts, idtype=idtype,
+                                      dtype=torch.float16, empty_first=True,
+                                      all_empty=all_empty, mapped=(True, False, True))
             for op, public in itertools.product(OPS, (False, True)):
-                with self.subTest(op=op, idtype=idtype, public=public):
-                    with self.assertRaisesRegex(
-                            dgl.DGLError, "SDDMMCsr does not support float16"):
-                        run_hetero(prepared, op, public=public)
-                    type(self).checked_cases += 1
+                with self.subTest(op=op, idtype=idtype, public=public,
+                                  all_empty=all_empty):
+                    self.check(prepared, op, public)
 
     def test_relation_specific_broadcast_and_dot_widths(self):
         layouts = [((3, 1), (1, 5)), ((7,), (2, 1, 7)), ((2, 1, 9), (1, 4, 9))]

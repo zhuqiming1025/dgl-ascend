@@ -31,7 +31,7 @@ void FarthestPointSampler(
 
   ATEN_FLOAT_TYPE_SWITCH(array->dtype, FloatType, "values", {
     ATEN_ID_TYPE_SWITCH(result->dtype, IdType, {
-      ATEN_XPU_SWITCH_CUDA(
+      ATEN_XPU_SWITCH_CUDA_ASCEND(
           array->ctx.device_type, XPU, "FarthestPointSampler", {
             impl::FarthestPointSampler<XPU, FloatType, IdType>(
                 array, batch_size, sample_points, dist, start_idx, result);
@@ -43,7 +43,7 @@ void FarthestPointSampler(
 void NeighborMatching(
     HeteroGraphPtr graph, const NDArray weight, IdArray result) {
   if (!aten::IsNullArray(weight)) {
-    ATEN_XPU_SWITCH_CUDA(
+    ATEN_XPU_SWITCH_CUDA_ASCEND(
         graph->Context().device_type, XPU, "NeighborMatching", {
           ATEN_FLOAT_TYPE_SWITCH(weight->dtype, FloatType, "weight", {
             ATEN_ID_TYPE_SWITCH(graph->DataType(), IdType, {
@@ -53,7 +53,7 @@ void NeighborMatching(
           });
         });
   } else {
-    ATEN_XPU_SWITCH_CUDA(
+    ATEN_XPU_SWITCH_CUDA_ASCEND(
         graph->Context().device_type, XPU, "NeighborMatching", {
           ATEN_ID_TYPE_SWITCH(graph->DataType(), IdType, {
             impl::NeighborMatching<XPU, IdType>(graph->GetCSRMatrix(0), result);

@@ -171,6 +171,11 @@ def copy_to(input, ctx, **kwargs):
 
 
 def is_pinned(input):
+    if (input.device.type == "cpu" and input.is_contiguous()
+            and hasattr(th, "npu") and th.npu.is_available()):
+        from ...utils.pin_memory import _is_dgl_pinned
+
+        return _is_dgl_pinned(input)
     return input.is_pinned()
 
 
@@ -405,6 +410,10 @@ def clamp(data, min_val, max_val):
 
 
 def replace_inf_with_zero(x):
+    if x.device.type == "npu" and x.dtype == th.float64:
+        # Ascend masked_fill does not accept double; where preserves its dtype
+        # and masks gradients at the same positions.
+        return th.where(th.isinf(x), 0.0, x)
     return th.masked_fill(x, th.isinf(x), 0)
 
 

@@ -1,5 +1,6 @@
 """Neighbor subgraph samplers for GraphBolt."""
 
+from contextlib import nullcontext
 from functools import partial
 
 import torch
@@ -22,6 +23,7 @@ from ..minibatch_transformer import MiniBatchTransformer
 
 from ..subgraph_sampler import all_to_all, revert_to_homo, SubgraphSampler
 from .fused_csc_sampling_graph import fused_csc_sampling_graph
+from . import npu_host
 from .sampled_subgraph_impl import SampledSubgraphImpl
 
 
@@ -163,16 +165,23 @@ class FetchInsubgraphData(MiniBatchTransformer):
         return minibatch
 
     def _fetch_per_layer_async(self, minibatch):
-        stream = torch.cuda.current_stream()
-        uva_stream = get_host_to_device_uva_stream()
-        uva_stream.wait_stream(stream)
-        with torch.cuda.stream(uva_stream):
+        npu = minibatch._seeds.device.type == "npu"
+        if npu:
+            stream = torch.npu.current_stream(minibatch._seeds.device)
+            context = nullcontext()
+        else:
+            stream = torch.cuda.current_stream()
+            uva_stream = get_host_to_device_uva_stream()
+            uva_stream.wait_stream(stream)
+            context = torch.cuda.stream(uva_stream)
+        with context:
             seeds = minibatch._seeds
             seed_offsets = minibatch._seed_offsets
             delattr(minibatch, "_seeds")
             delattr(minibatch, "_seed_offsets")
 
-            seeds.record_stream(torch.cuda.current_stream())
+            if not npu:
+                seeds.record_stream(uva_stream)
 
             # Packs tensors for batch slicing.
             tensors_to_be_sliced = [self.graph.indices]
@@ -199,14 +208,24 @@ class FetchInsubgraphData(MiniBatchTransformer):
                     has_original_edge_ids = True
 
             # Slices the batched tensors.
-            future = torch.ops.graphbolt.index_select_csc_batched_async(
-                self.graph.csc_indptr,
-                tensors_to_be_sliced,
-                seeds,
-                # When there are no edge ids, we assume it is arange(num_edges).
-                not has_original_edge_ids,
-                None,
-            )
+            ptr = self.graph.csc_indptr
+            if npu and ptr.device.type == "cpu":
+                future = npu_host.submit(
+                    seeds.device,
+                    npu_host.slice_csc,
+                    ptr,
+                    tensors_to_be_sliced,
+                    seeds,
+                    not has_original_edge_ids,
+                )
+            else:
+                future = torch.ops.graphbolt.index_select_csc_batched_async(
+                    ptr,
+                    tensors_to_be_sliced,
+                    seeds,
+                    not has_original_edge_ids,
+                    None,
+                )
 
         yield
 
@@ -276,6 +295,7 @@ class SamplePerLayer(MiniBatchTransformer):
         )
         if (
             overlap_fetch
+            and not npu_host.npu_only()
             and sampler.__name__ == "sample_neighbors"
             and (
                 graph.indices.is_pinned()
@@ -565,6 +585,10 @@ class CompactPerLayer(MiniBatchTransformer):
             counts_sent[
                 torch.arange(i, world_size * num_ntypes, num_ntypes)
             ] = offsets.diff()
+        seeds = minibatch._seed_nodes
+        seed = next(iter(seeds.values())) if isinstance(seeds, dict) else seeds
+        if seed.device.type == "npu":
+            counts_sent = counts_sent.to(seed.device)
         counts_received = torch.empty_like(counts_sent)
         subgraph._counts_future = all_to_all(
             counts_received.split(num_ntypes),

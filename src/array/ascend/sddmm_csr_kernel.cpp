@@ -1,222 +1,12 @@
-#include "kernel_operator.h"
+#include "feature_tile.h"
+
+namespace ft = dgl::ascend::feature;
 
 #define DGL_SDDMM_CSR_DEVICE
 #include "sddmm_csr.h"
 #undef DGL_SDDMM_CSR_DEVICE
 
-constexpr uint64_t kFp64FractionMask = (1ULL << 52) - 1;
-constexpr uint64_t kFp64HiddenBit = 1ULL << 52;
-constexpr uint64_t kFp64QuietBit = 1ULL << 51;
-
-__aicore__ inline uint64_t ShiftRightJam(uint64_t value, uint32_t distance)
-{
-    if (distance == 0) {
-        return value;
-    }
-    if (distance < 64) {
-        const uint64_t lostMask = (1ULL << distance) - 1;
-        return (value >> distance) | ((value & lostMask) != 0 ? 1ULL : 0ULL);
-    }
-    return value != 0 ? 1ULL : 0ULL;
-}
-
-
-// 拆解 Double 数据类型进行相加
-__aicore__ inline uint64_t AddFp64Bits(uint64_t lhsBits, uint64_t rhsBits)
-{
-    constexpr uint64_t magnitudeMask = 0x7fffffffffffffffULL;
-    constexpr uint64_t infinityBits = 0x7ff0000000000000ULL;
-
-    // 排序前处理 NaN，保留原始左操作数的优先级。
-    if ((lhsBits & magnitudeMask) > infinityBits) return lhsBits | kFp64QuietBit;
-    if ((rhsBits & magnitudeMask) > infinityBits) return rhsBits | kFp64QuietBit;
-
-    // 去掉符号位后，位模式的大小顺序与绝对值一致。
-    if ((lhsBits & magnitudeMask) < (rhsBits & magnitudeMask)) {
-        const uint64_t savedBits = lhsBits;
-        lhsBits = rhsBits;
-        rhsBits = savedBits;
-    }
-    if ((lhsBits & magnitudeMask) == infinityBits) {
-        if ((rhsBits & magnitudeMask) == infinityBits && (lhsBits >> 63) != (rhsBits >> 63)) {
-            return 0x7ff8000000000000ULL;
-        }
-        return lhsBits;
-    }
-    if ((rhsBits & magnitudeMask) == 0) {
-        // 两个零相加时，仅 -0 + -0 得到 -0。
-        return (lhsBits & magnitudeMask) == 0 ? (lhsBits & rhsBits) : lhsBits;
-    }
-
-    const uint32_t lhsSign = static_cast<uint32_t>(lhsBits >> 63);
-    const uint32_t rhsSign = static_cast<uint32_t>(rhsBits >> 63);
-    uint32_t lhsExponent = static_cast<uint32_t>((lhsBits >> 52) & 0x7ffULL);
-    uint32_t rhsExponent = static_cast<uint32_t>((rhsBits >> 52) & 0x7ffULL);
-    uint64_t lhsSignificand = (lhsBits & kFp64FractionMask) | (lhsExponent == 0 ? 0ULL : kFp64HiddenBit);
-    uint64_t rhsSignificand = (rhsBits & kFp64FractionMask) | (rhsExponent == 0 ? 0ULL : kFp64HiddenBit);
-    // 非规格化数没有隐藏位，其有效指数与最小规格化数相同。
-    lhsExponent = lhsExponent == 0 ? 1 : lhsExponent;
-    rhsExponent = rhsExponent == 0 ? 1 : rhsExponent;
-
-    // 低三位用于 guard、round、sticky 舍入。
-    lhsSignificand <<= 3;
-    rhsSignificand = ShiftRightJam(rhsSignificand << 3, lhsExponent - rhsExponent);
-    uint64_t resultSignificand = 0;
-    uint32_t resultExponent = lhsExponent;
-
-    if (lhsSign == rhsSign) {
-        resultSignificand = lhsSignificand + rhsSignificand;
-        if ((resultSignificand & (1ULL << 56)) != 0) {
-            resultSignificand = ShiftRightJam(resultSignificand, 1);
-            ++resultExponent;
-        }
-    } else {
-        resultSignificand = lhsSignificand - rhsSignificand;
-        if (resultSignificand == 0) {
-            return 0;
-        }
-        // 将最高有效位移到 bit 55，并在指数降到 1 时保留非规格化结果。
-        const uint32_t leadingZeros = static_cast<uint32_t>(AscendC::CountLeadingZero(resultSignificand)) - 8;
-        const uint32_t normalizeShift = leadingZeros < resultExponent ? leadingZeros : resultExponent - 1;
-        resultSignificand <<= normalizeShift;
-        resultExponent -= normalizeShift;
-    }
-
-    const uint32_t roundBits = static_cast<uint32_t>(resultSignificand & 7ULL);
-    uint64_t roundedSignificand = resultSignificand >> 3;
-    if (roundBits > 4U || (roundBits == 4U && (roundedSignificand & 1ULL) != 0)) {
-        ++roundedSignificand;
-        if ((roundedSignificand & (1ULL << 53)) != 0) {
-            roundedSignificand >>= 1;
-            ++resultExponent;
-        }
-    }
-
-    if (resultExponent >= 0x7ffU) {
-        return (static_cast<uint64_t>(lhsSign) << 63) | infinityBits;
-    }
-    const uint64_t storedExponent = resultExponent == 1 && roundedSignificand < kFp64HiddenBit ? 0ULL : resultExponent;
-    return (static_cast<uint64_t>(lhsSign) << 63) | (storedExponent << 52) |
-           (roundedSignificand & kFp64FractionMask);
-}
-
-__aicore__ inline uint64_t SubFp64Bits(uint64_t lhsBits, uint64_t rhsBits)
-{
-    // Negate finite values and infinities, preserving a NaN's original sign.
-    if ((lhsBits & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL)
-        return lhsBits | kFp64QuietBit;
-    if ((rhsBits & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL)
-        return rhsBits | kFp64QuietBit;
-    return AddFp64Bits(lhsBits, rhsBits ^ (1ULL << 63));
-}
-
-__aicore__ inline uint64_t NormalizeFp64Bits(uint64_t bits, int32_t &exponent)
-{
-    exponent = static_cast<int32_t>((bits >> 52) & 0x7ffULL);
-    uint64_t significand = bits & kFp64FractionMask;
-    if (exponent != 0) return significand | kFp64HiddenBit;
-    const uint32_t shift =
-        static_cast<uint32_t>(AscendC::CountLeadingZero(significand)) - 11;
-    exponent = 1 - static_cast<int32_t>(shift);
-    return significand << shift;
-}
-
-__aicore__ inline uint64_t RoundFp64Bits(
-    uint64_t sign, int32_t exponent, uint64_t significand)
-{
-    if (exponent <= 0) {
-        significand = ShiftRightJam(significand, static_cast<uint32_t>(1 - exponent));
-        exponent = 1;
-    }
-    const uint32_t roundBits = static_cast<uint32_t>(significand & 7ULL);
-    uint64_t rounded = significand >> 3;
-    if (roundBits > 4U || (roundBits == 4U && (rounded & 1ULL) != 0)) {
-        ++rounded;
-        if ((rounded & (1ULL << 53)) != 0) {
-            rounded >>= 1;
-            ++exponent;
-        }
-    }
-    if (exponent >= 0x7ff) return sign | 0x7ff0000000000000ULL;
-    const uint64_t storedExponent =
-        exponent == 1 && rounded < kFp64HiddenBit ? 0ULL : static_cast<uint64_t>(exponent);
-    return sign | (storedExponent << 52) | (rounded & kFp64FractionMask);
-}
-
-__aicore__ inline uint64_t MulFp64Bits(uint64_t lhsBits, uint64_t rhsBits)
-{
-    constexpr uint64_t magnitudeMask = 0x7fffffffffffffffULL;
-    constexpr uint64_t infinityBits = 0x7ff0000000000000ULL;
-    const uint64_t lhsMagnitude = lhsBits & magnitudeMask;
-    const uint64_t rhsMagnitude = rhsBits & magnitudeMask;
-    const uint64_t sign = (lhsBits ^ rhsBits) & (1ULL << 63);
-    if (lhsMagnitude > infinityBits) return lhsBits | kFp64QuietBit;
-    if (rhsMagnitude > infinityBits) return rhsBits | kFp64QuietBit;
-    if (lhsMagnitude == infinityBits || rhsMagnitude == infinityBits) {
-        if (lhsMagnitude == 0 || rhsMagnitude == 0) return infinityBits | kFp64QuietBit;
-        return sign | infinityBits;
-    }
-    if (lhsMagnitude == 0 || rhsMagnitude == 0) return sign;
-
-    int32_t lhsExponent, rhsExponent;
-    const uint64_t lhsSignificand = NormalizeFp64Bits(lhsBits, lhsExponent);
-    const uint64_t rhsSignificand = NormalizeFp64Bits(rhsBits, rhsExponent);
-    constexpr uint64_t lowMask = 0xffffffffULL;
-    const uint64_t product00 = (lhsSignificand & lowMask) * (rhsSignificand & lowMask);
-    const uint64_t product01 = (lhsSignificand & lowMask) * (rhsSignificand >> 32);
-    const uint64_t product10 = (lhsSignificand >> 32) * (rhsSignificand & lowMask);
-    const uint64_t product11 = (lhsSignificand >> 32) * (rhsSignificand >> 32);
-    const uint64_t middle =
-        (product00 >> 32) + (product01 & lowMask) + (product10 & lowMask);
-    const uint64_t low = (middle << 32) | (product00 & lowMask);
-    const uint64_t high =
-        product11 + (product01 >> 32) + (product10 >> 32) + (middle >> 32);
-    // The exact 106-bit product has its leading bit at position 104 or 105.
-    const uint32_t carry = static_cast<uint32_t>((high >> 41) & 1ULL);
-    const uint32_t shift = 49 + carry;
-    const uint64_t significand = (high << (64 - shift)) | (low >> shift) |
-        ((low & ((1ULL << shift) - 1)) != 0 ? 1ULL : 0ULL);
-    return RoundFp64Bits(
-        sign, lhsExponent + rhsExponent - 1023 + static_cast<int32_t>(carry), significand);
-}
-
-__aicore__ inline uint64_t DivFp64Bits(uint64_t lhsBits, uint64_t rhsBits)
-{
-    constexpr uint64_t magnitudeMask = 0x7fffffffffffffffULL;
-    constexpr uint64_t infinityBits = 0x7ff0000000000000ULL;
-    const uint64_t lhsMagnitude = lhsBits & magnitudeMask;
-    const uint64_t rhsMagnitude = rhsBits & magnitudeMask;
-    const uint64_t sign = (lhsBits ^ rhsBits) & (1ULL << 63);
-    if (lhsMagnitude > infinityBits) return lhsBits | kFp64QuietBit;
-    if (rhsMagnitude > infinityBits) return rhsBits | kFp64QuietBit;
-    if ((lhsMagnitude == 0 && rhsMagnitude == 0) ||
-        (lhsMagnitude == infinityBits && rhsMagnitude == infinityBits))
-        return infinityBits | kFp64QuietBit;
-    if (lhsMagnitude == infinityBits || rhsMagnitude == 0) return sign | infinityBits;
-    if (rhsMagnitude == infinityBits || lhsMagnitude == 0) return sign;
-
-    int32_t lhsExponent, rhsExponent;
-    uint64_t remainder = NormalizeFp64Bits(lhsBits, lhsExponent);
-    const uint64_t divisor = NormalizeFp64Bits(rhsBits, rhsExponent);
-    int32_t exponent = lhsExponent - rhsExponent + 1023;
-    if (remainder < divisor) {
-        remainder <<= 1;
-        --exponent;
-    }
-    // Generate the normalized significand plus three rounding bits. A nonzero
-    // remainder supplies the sticky bit; every intermediate fits in 54 bits.
-    uint64_t quotient = 0;
-    for (uint32_t bit = 0; bit < 56; ++bit) {
-        quotient <<= 1;
-        if (remainder >= divisor) {
-            remainder -= divisor;
-            quotient |= 1ULL;
-        }
-        remainder <<= 1;
-    }
-    quotient |= remainder != 0 ? 1ULL : 0ULL;
-    return RoundFp64Bits(sign, exponent, quotient);
-}
+#include "fp64_arithmetic.h"
 
 template <typename T, typename IdType, uint32_t InputLhsTarget, uint32_t InputRhsTarget, bool UseBroadcast, bool HasEdgeMap>
 class SDDMMCsrKernel {
@@ -473,9 +263,6 @@ private:
                 scalarToVectorInputsEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::S_V>());
                 mte2ToVectorBroadcastEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::MTE2_V>());
                 vectorToMte2BroadcastEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::V_MTE2>());
-            } else {
-                mte2ToScalarBroadcastEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::MTE2_S>());
-                scalarToMte2BroadcastEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::S_MTE2>());
             }
         }
         if constexpr (IsFp32 && !UseBroadcast) {
@@ -511,9 +298,6 @@ private:
                 pipe.ReleaseEventID<AscendC::HardEvent::S_V>(scalarToVectorInputsEvent_);
                 pipe.ReleaseEventID<AscendC::HardEvent::MTE2_V>(mte2ToVectorBroadcastEvent_);
                 pipe.ReleaseEventID<AscendC::HardEvent::V_MTE2>(vectorToMte2BroadcastEvent_);
-            } else {
-                pipe.ReleaseEventID<AscendC::HardEvent::MTE2_S>(mte2ToScalarBroadcastEvent_);
-                pipe.ReleaseEventID<AscendC::HardEvent::S_MTE2>(scalarToMte2BroadcastEvent_);
             }
         }
         if constexpr (IsFp32 && !UseBroadcast) {
@@ -628,7 +412,8 @@ private:
                 }
             }
         } else {
-            for (uint32_t featureIndex = 0; featureIndex < featureCount_; ++featureIndex) elementOffsets.SetValue(featureIndex, 0);
+            AscendC::Duplicate(elementOffsets.template ReinterpretCast<int32_t>(), int32_t{0}, 2 * featureCount_);
+            ft::Fence<AscendC::HardEvent::V_S>();
         }
         uint64_t minInputOffset = static_cast<uint64_t>(elementOffsets.GetValue(0));
         uint64_t maxInputOffset = minInputOffset;
@@ -647,15 +432,19 @@ private:
         if (plan.fitsTemp) {
             plan.inputSpan = static_cast<uint32_t>(inputSpan);
             plan.tempRowStride = AlignedFeature(plan.inputSpan);
-            // Gather API 可以操作 Float32 数据类型，准备 Gather 所需的临时缓冲区字节偏移
+            // FP64 transport gathers both words of each IEEE-754 lane.
+            constexpr uint32_t words = sizeof(T) / sizeof(uint32_t);
+            auto byteOffsets = offsetBuf.Get<uint32_t>();
+            for (uint32_t i = 0; i < featureCount_; ++i) {
+                const uint32_t offset = (elementOffsets.GetValue(i) - minInputOffset) * sizeof(T);
+                byteOffsets.SetValue(words * i, offset);
+                if constexpr (words == 2) byteOffsets.SetValue(words * i + 1, offset + 4);
+            }
             if constexpr (IsFp32) {
-                auto byteOffsets = offsetBuf.Get<uint32_t>();
-                for (uint32_t featureIndex = 0; featureIndex < featureCount_; ++featureIndex) {
-                    const uint64_t inputOffset = static_cast<uint64_t>(elementOffsets.GetValue(featureIndex));
-                    byteOffsets.SetValue(featureIndex, static_cast<uint32_t>((inputOffset - minInputOffset) * sizeof(T)));
-                }
                 AscendC::SetFlag<AscendC::HardEvent::S_V>(scalarToVectorOffsetsEvent_);
                 AscendC::WaitFlag<AscendC::HardEvent::S_V>(scalarToVectorOffsetsEvent_);
+            } else {
+                ft::Fence<AscendC::HardEvent::S_V>();
             }
         }
         return plan;
@@ -669,15 +458,27 @@ private:
             if (!plan.isIdentity) {
                 auto offsets = offsetBuf.Get<int64_t>();
                 if (!plan.fitsTemp) {
-                    // 该 Tile 所涉及的源特征值跨度比较大，超出临时广播可以容纳的元素数量，需要结合 GetValue 和 SetValue 来赋值
-                    for (uint32_t i = 0; i < rowCount; ++i) {
-                        const uint64_t row = GetFeatureRow<Target>(csrEdge, i, tileSourceRowBegin);
-                        for (uint32_t featureIndex = 0; featureIndex < featureCount_; ++featureIndex) 
-                            localData.SetValue(i * localFeatureStride_ + featureIndex, globalData.GetValue(row * inputFeatureSize + static_cast<uint64_t>(offsets.GetValue(featureIndex))));
-                    }
-                    if constexpr (IsFp32) {
-                        for (uint32_t i = 0; i < rowCount; ++i)
-                            for (uint32_t featureIndex = featureCount_; featureIndex < localFeatureStride_; ++featureIndex) localData.SetValue(i * localFeatureStride_ + featureIndex, 0);
+                    // A broadcast wrap can span distant GM addresses even
+                    // when most of the row consists of short contiguous runs.
+                    constexpr uint32_t lanes = BlockBytes / sizeof(T);
+                    for (uint32_t f = 0; f < featureCount_; f += lanes) {
+                        const uint32_t n = static_cast<uint32_t>(Min(featureCount_ - f, lanes));
+                        const uint64_t first = offsets.GetValue(f);
+                        bool linear = true;
+                        for (uint32_t k = 1; k < n && linear; ++k)
+                            linear = static_cast<uint64_t>(offsets.GetValue(f + k)) == first + k;
+                        for (uint32_t i = 0; i < rowCount; ++i) {
+                            const uint64_t row = GetFeatureRow<Target>(csrEdge, i, tileSourceRowBegin);
+                            auto block = localData[i * localFeatureStride_ + f];
+                            if (linear) {
+                                CopyFeatureRow(block, globalData, row * inputFeatureSize + first, n, lanes);
+                            } else {
+                                for (uint32_t k = 0; k < n; ++k)
+                                    block.SetValue(k, globalData.GetValue(row * inputFeatureSize + offsets.GetValue(f + k)));
+                                if constexpr (IsFp32)
+                                    for (uint32_t k = n; k < lanes; ++k) block.SetValue(k, 0);
+                            }
+                        }
                     }
                     return;
                 }
@@ -695,13 +496,15 @@ private:
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vectorToMte2BroadcastEvent_);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(vectorToMte2BroadcastEvent_);
                 } else {
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarBroadcastEvent_);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarBroadcastEvent_);
+                    ft::Fence<AscendC::HardEvent::MTE2_V>();
+                    auto byteOffsets = offsetBuf.Get<uint32_t>();
+                    auto output = localData.template ReinterpretCast<uint32_t>();
+                    auto source = temp.template ReinterpretCast<uint32_t>();
                     for (uint32_t i = 0; i < rowCount; ++i)
-                        for (uint32_t featureIndex = 0; featureIndex < featureCount_; ++featureIndex)
-                            localData.SetValue(i * localFeatureStride_ + featureIndex, temp.GetValue(i * plan.tempRowStride + static_cast<uint32_t>(static_cast<uint64_t>(offsets.GetValue(featureIndex)) - plan.minInputOffset)));
-                    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(scalarToMte2BroadcastEvent_);
-                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(scalarToMte2BroadcastEvent_);
+                        AscendC::Gather(output[2 * i * localFeatureStride_], source[2 * i * plan.tempRowStride],
+                                        byteOffsets, 0, 2 * featureCount_);
+                    ft::Fence<AscendC::HardEvent::V_MTE2>();
+                    ft::Fence<AscendC::HardEvent::V_S>();
                 }
                 return;
             }
@@ -795,8 +598,14 @@ private:
         if (IsCopy()) {
             if constexpr (BothOperandsUseSource) {
                 for (uint32_t i = 0; i < edgeCount; ++i) {
-                    if constexpr (IsFp32) AscendC::DataCopy(out[i * localFeatureStride_], rhs, localFeatureStride_);
-                    else for (uint32_t j = 0; j < featureCount_; ++j) out.SetValue(i * localFeatureStride_ + j, rhs.GetValue(j));
+                    if constexpr (IsFp32) {
+                        AscendC::DataCopy(out[i * localFeatureStride_], rhs, localFeatureStride_);
+                    } else {
+                        ft::Fence<AscendC::HardEvent::MTE2_V>();
+                        AscendC::DataCopy(out[i * localFeatureStride_].template ReinterpretCast<uint32_t>(),
+                                          rhs.template ReinterpretCast<uint32_t>(), 2 * localFeatureStride_);
+                        ft::Fence<AscendC::HardEvent::V_S>();
+                    }
                 }
             }
             return;
@@ -828,15 +637,20 @@ private:
                 ComputeVector(out[i * localFeatureStride_], lhs, rhs[BothOperandsUseSource ? 0 : i * localFeatureStride_], featureCount_);
             }
         } else {
-            for (uint32_t featureIndex = 0; featureIndex < featureCount_; ++featureIndex) {
-                if constexpr (BothOperandsUseSource) {
-                    const uint64_t result = ComputeScalar(lhs.GetValue(featureIndex), rhs.GetValue(featureIndex));
-                    for (uint32_t i = 0; i < edgeCount; ++i) out.SetValue(i * localFeatureStride_ + featureIndex, result);
-                } else {
-                    for (uint32_t i = 0; i < edgeCount; ++i) {
-                        const uint64_t lhsBits = lhs.GetValue((HasSourceOperand ? 0 : i * localFeatureStride_) + featureIndex);
-                        const uint64_t rhsBits = rhs.GetValue(i * localFeatureStride_ + featureIndex);
-                        out.SetValue(i * localFeatureStride_ + featureIndex, ComputeScalar(lhsBits, rhsBits));
+            if constexpr (BothOperandsUseSource) {
+                for (uint32_t f = 0; f < featureCount_; ++f)
+                    out.SetValue(f, ComputeScalar(lhs.GetValue(f), rhs.GetValue(f)));
+                ft::Fence<AscendC::HardEvent::S_V>();
+                auto words = out.template ReinterpretCast<uint32_t>();
+                for (uint32_t i = 1; i < edgeCount; ++i)
+                    AscendC::DataCopy(words[2 * i * localFeatureStride_], words, 2 * localFeatureStride_);
+                ft::Fence<AscendC::HardEvent::V_S>();
+            } else {
+                for (uint32_t i = 0; i < edgeCount; ++i) {
+                    for (uint32_t f = 0; f < featureCount_; ++f) {
+                        const uint64_t l = lhs.GetValue((HasSourceOperand ? 0 : i * localFeatureStride_) + f);
+                        const uint64_t r = rhs.GetValue(i * localFeatureStride_ + f);
+                        out.SetValue(i * localFeatureStride_ + f, ComputeScalar(l, r));
                     }
                 }
             }
@@ -887,10 +701,22 @@ private:
                 for (uint32_t group = 0; group < dotFeatureCount_; ++group) {
                     const uint32_t count = static_cast<uint32_t>(Min(featureCount_ - inputOffset, reduceSize_ - (featureBegin_ + inputOffset) % reduceSize_));
                     T sum = 0;
-                    for (uint32_t k = 0; k < count; ++k) {
-                        const T value = products.GetValue(row * localFeatureStride_ + inputOffset + k);
-                        if constexpr (IsFp32) sum += value;
-                        else sum = AddFp64Bits(sum, value);
+                    const uint32_t base = row * localFeatureStride_ + inputOffset;
+                    if constexpr (IsFp32) {
+                        // Vector reductions require a 32-byte aligned UB source.
+                        uint32_t k = 0;
+                        for (; k < count && (base + k) % 8; ++k) sum += products.GetValue(base + k);
+                        auto reduced = dotTempBuf_.Get<float>();
+                        for (; k < count; k += 64) {
+                            const uint32_t lanes = count - k < 64 ? count - k : 64;
+                            ft::Fence<AscendC::HardEvent::S_V>();
+                            AscendC::WholeReduceSum<float, true>(reduced, products[base + k], lanes, 1, 1, 1, 8);
+                            ft::Fence<AscendC::HardEvent::V_S>();
+                            sum += reduced.GetValue(0);
+                        }
+                    } else {
+                        for (uint32_t k = 0; k < count; ++k)
+                            sum = AddFp64Bits(sum, products.GetValue(base + k));
                     }
                     out.SetValue(row * dotFeatureStride_ + group, sum);
                     inputOffset += count;
@@ -982,7 +808,6 @@ private:
     int32_t mte2ToScalarOffsetsEvent_, scalarToVectorOffsetsEvent_;
     int32_t scalarToVectorInputsEvent_;
     int32_t mte2ToVectorBroadcastEvent_, vectorToMte2BroadcastEvent_;
-    int32_t mte2ToScalarBroadcastEvent_, scalarToMte2BroadcastEvent_;
     int32_t mte2ToScalarFeatureDrainEvent_;
     bool hasLhsOffset_, hasRhsOffset_;
     SDDMMCsrOp operation_;

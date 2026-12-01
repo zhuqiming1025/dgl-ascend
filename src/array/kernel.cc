@@ -9,17 +9,18 @@
 #ifdef DGL_USE_ASCEND
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
+#include "ascend/graph_format.h"
 #endif
 
 #include "../c_api_common.h"
 #include "./check.h"
+#include "ascend/float_type_switch.h"
 #include "kernel_decl.h"
 
 using namespace dgl::runtime;
 
 namespace dgl {
 namespace aten {
-namespace {}  // namespace
 
 /** @brief Generalized Sparse Matrix-Matrix Multiplication. */
 void SpMM(
@@ -31,7 +32,7 @@ void SpMM(
 
   ATEN_XPU_SWITCH_CUDA_ASCEND(graph->Context().device_type, XPU, "SpMM", {
     ATEN_ID_TYPE_SWITCH(graph->DataType(), IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(out->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(out->dtype, Dtype, XPU, "Feature data", {
         if (format == SparseFormat::kCSC) {
           SpMMCsr<XPU, IdType, Dtype>(
               op, reduce, bcast, graph->GetCSCMatrix(0), ufeat, efeat, out,
@@ -40,6 +41,10 @@ void SpMM(
           SpMMCoo<XPU, IdType, Dtype>(
               op, reduce, bcast, graph->GetCOOMatrix(0), ufeat, efeat, out,
               out_aux);
+        } else if (XPU == kDGLAscend) {
+          SpMMCsr<XPU, IdType, Dtype>(
+              op, reduce, bcast, CSRTranspose(graph->GetCSRMatrix(0)),
+              ufeat, efeat, out, out_aux);
         } else {
           LOG(FATAL) << "SpMM only supports CSC and COO formats";
         }
@@ -65,13 +70,14 @@ void SegmentMM(
   }
   CHECK_EQ(B->shape[0], seglen_A.NumElements())
       << "segment_mm expects len(seglen_A) == B.shape[0]";
-  CHECK_EQ(seglen_A->ctx.device_type, kDGLCPU)
-      << "segment_mm expects seglen_A to be on CPU.";
+  CHECK(seglen_A->ctx.device_type == kDGLCPU ||
+        (A->ctx.device_type == kDGLAscend && seglen_A->ctx == A->ctx))
+      << "segment_mm expects seglen_A on CPU or on the same Ascend device as A.";
   CHECK(A->ctx == B->ctx)
       << "segment_mm expects A and B to be of the same device";
   ATEN_XPU_SWITCH_CUDA_ASCEND(A->ctx.device_type, XPU, "SegmentMM", {
     ATEN_ID_TYPE_SWITCH(seglen_A->dtype, IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(A->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(A->dtype, Dtype, XPU, "Feature data", {
         SegmentMM<XPU, IdType, Dtype>(A, B, C, seglen_A, A_trans, B_trans);
       });
     });
@@ -84,14 +90,15 @@ void SegmentMMBackwardB(
                           "for the first input.";
   CHECK_EQ(dC->ndim, 2) << "segment_mm_backward operator expects a 2D tensor "
                            "for the second input.";
-  CHECK_EQ(seglen->ctx.device_type, kDGLCPU)
-      << "segment_mm expects seglen to be on CPU.";
+  CHECK(seglen->ctx.device_type == kDGLCPU ||
+        (A->ctx.device_type == kDGLAscend && seglen->ctx == A->ctx))
+      << "segment_mm expects seglen on CPU or on the same Ascend device as A.";
   CHECK_EQ(A->shape[0], dC->shape[0])
       << "segment_mm_backward expects A.shape[0] == dC.shape[0] "
          "(K_sum consistency)";
   ATEN_XPU_SWITCH_CUDA_ASCEND(A->ctx.device_type, XPU, "SegmentMMBackwardB", {
     ATEN_ID_TYPE_SWITCH(seglen->dtype, IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(A->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(A->dtype, Dtype, XPU, "Feature data", {
         SegmentMMBackwardB<XPU, IdType, Dtype>(A, dC, dB, seglen);
       });
     });
@@ -113,7 +120,9 @@ void GatherMM(
     // Both None: C[r] = A[r] @ B[r] (math definition: idx None -> arange(m)).
     // Requires A.shape[0] == B.shape[0] (m == R) when m > 0; for m == 0 the
     // output is empty ([0, n]) regardless of R, so no constraint is needed.
-    if (A->shape[0] > 0) {
+    const bool empty_gather = A->ctx.device_type == kDGLAscend && C->shape[0] == 0 &&
+        (idx_a->ctx == A->ctx || idx_b->ctx == A->ctx);
+    if (A->shape[0] > 0 && !empty_gather) {
       CHECK_EQ(A->shape[0], B->shape[0])
           << "gather_mm expects A.shape[0] == B.shape[0] when both idx_a and "
              "idx_b are None and m > 0.";
@@ -144,7 +153,7 @@ void GatherMM(
                           : idx_a->dtype;
   ATEN_XPU_SWITCH_CUDA_ASCEND(A->ctx.device_type, XPU, "GatherMM", {
     ATEN_ID_TYPE_SWITCH(idtype, IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(A->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(A->dtype, Dtype, XPU, "Feature data", {
         GatherMM<XPU, IdType, Dtype>(A, B, C, idx_a, idx_b);
       });
     });
@@ -188,7 +197,7 @@ void GatherMMScatter(
       : (!aten::IsNullArray(idx_a) ? idx_a->dtype : idx_b->dtype);
   ATEN_XPU_SWITCH_CUDA_ASCEND(A->ctx.device_type, XPU, "GatherMMScatter", {
     ATEN_ID_TYPE_SWITCH(idtype_scatter, IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(A->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(A->dtype, Dtype, XPU, "Feature data", {
         GatherMMScatter<XPU, IdType, Dtype>(A, B, C, idx_a, idx_b, idx_c);
       });
     });
@@ -213,24 +222,34 @@ void SpMMHetero(
       (ufeat_vec.size() == 0) ? NullArray() : ufeat_vec[pair.first];
   NDArray efeat_etype0 = (efeat_vec.size() == 0) ? NullArray() : efeat_vec[0];
   for (dgl_type_t etype = 0; etype < graph->NumEdgeTypes(); ++etype) {
-    vec_graph.push_back(graph->GetCSCMatrix(etype));
+#ifdef DGL_USE_ASCEND
+    if (graph->Context().device_type == kDGLAscend) {
+      vec_graph.push_back(ascend::IncomingCSR(graph, etype, graph->Context()));
+      format = SparseFormat::kCSC;
+    } else
+#endif
+    {
+      vec_graph.push_back(graph->GetCSCMatrix(etype));
+    }
     auto pair = graph->meta_graph()->FindEdge(etype);
     ufeat_eid.push_back(pair.first);
     efeat_eid.push_back(etype);
     out_eid.push_back(pair.second);
-    if (ufeat_etype0->shape[1] != ufeat_vec[pair.first]->shape[1])
+    if (op != "copy_rhs" && ufeat_etype0->ndim > 1 &&
+        ufeat_etype0->shape[1] != ufeat_vec[pair.first]->shape[1])
       LOG(FATAL) << "Column width of the input node features of all etypes "
                     "must be same.";
-    if (efeat_etype0->shape[1] != efeat_vec[etype]->shape[1])
+    if (op != "copy_lhs" && efeat_etype0->ndim > 1 &&
+        efeat_etype0->shape[1] != efeat_vec[etype]->shape[1])
       LOG(FATAL) << "Column width of the input edge features of all etypes "
                     "must be same.";
   }
   const auto& bcast = CalcBcastOff(op, ufeat_etype0, efeat_etype0);
 
-  ATEN_XPU_SWITCH_CUDA(graph->Context().device_type, XPU, "SpMM", {
+  ATEN_XPU_SWITCH_CUDA_ASCEND(graph->Context().device_type, XPU, "SpMM", {
     ATEN_ID_TYPE_SWITCH(
         graph->DataType(), IdType, {
-          ATEN_FLOAT_TYPE_SWITCH_16BITS(
+          DGL_FLOAT_TYPE_SWITCH_ASCEND(
               (*out)[out_eid[0]]->dtype, Dtype, XPU, "Feature data", {
                 if (format == SparseFormat::kCSC) {
                   SpMMCsrHetero<XPU, IdType, Dtype>(
@@ -257,7 +276,7 @@ void SDDMM(
 
   ATEN_XPU_SWITCH_CUDA_ASCEND(graph->Context().device_type, XPU, "SDDMM", {
     ATEN_ID_TYPE_SWITCH(graph->DataType(), IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(out->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(out->dtype, Dtype, XPU, "Feature data", {
         if (format == SparseFormat::kCSR) {
           SDDMMCsr<XPU, IdType, Dtype>(
               op, bcast, graph->GetCSRMatrix(0), lhs, rhs, out, lhs_target,
@@ -266,6 +285,11 @@ void SDDMM(
           SDDMMCoo<XPU, IdType, Dtype>(
               op, bcast, graph->GetCOOMatrix(0), lhs, rhs, out, lhs_target,
               rhs_target);
+        } else if (XPU == kDGLAscend && format == SparseFormat::kCSC) {
+          // CSC is outgoing CSR on the reverse graph. Edge IDs are unchanged.
+          SDDMMCsr<XPU, IdType, Dtype>(
+              op, bcast, graph->GetCSCMatrix(0), lhs, rhs, out,
+              2 - lhs_target, 2 - rhs_target);
         } else {
           LOG(FATAL) << "SDDMM only supports CSR and COO formats";
         }
@@ -301,11 +325,25 @@ void SDDMMHetero(
     lhs_eid.push_back(get_typeid_by_target(graph, lhs_target, etype));
     rhs_eid.push_back(get_typeid_by_target(graph, rhs_target, etype));
   }
-  const auto& bcast = CalcBcastOff(op, lhs[lhs_eid[0]], rhs[rhs_eid[0]]);
+#ifdef DGL_USE_ASCEND
+  if (graph->Context().device_type == kDGLAscend) {
+    // Relations may have different allowed layouts and feature broadcasts.
+    for (dgl_type_t etype = 0; etype < graph->NumEdgeTypes(); ++etype) {
+      auto relation = graph->NumEdgeTypes() == 1 ? graph : graph->GetRelationGraph(etype);
+      SDDMM(op, relation, op == "copy_rhs" ? NullArray() : lhs[lhs_eid[etype]],
+            op == "copy_lhs" ? NullArray() : rhs[rhs_eid[etype]], out[etype],
+            lhs_target, rhs_target);
+    }
+    return;
+  }
+#endif
+  const auto& bcast = CalcBcastOff(
+      op, op == "copy_rhs" ? NullArray() : lhs[lhs_eid[0]],
+      op == "copy_lhs" ? NullArray() : rhs[rhs_eid[0]]);
 
   ATEN_XPU_SWITCH_CUDA_ASCEND(graph->Context().device_type, XPU, "SDDMM", {
     ATEN_ID_TYPE_SWITCH(graph->DataType(), IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(
           out[0]->dtype, Dtype, XPU, "Feature data", {
             if (format == SparseFormat::kCSR) {
               std::vector<CSRMatrix> vec_csr;
@@ -351,13 +389,18 @@ void Edge_softmax_forward(
     });
 #ifdef DGL_USE_ASCEND
   } else if (dev_type == kDGLAscend) {
+    const auto csc = ascend::IncomingCSR(graph, 0, out->ctx);
     ATEN_ID_TYPE_SWITCH(graph->DataType(), IdType, {
       if (out->dtype.code == kDGLFloat && out->dtype.bits == 32) {
         Edge_softmax_csr_forward<kDGLAscend, IdType, float>(
-            op, bcast, graph->GetCSCMatrix(0), ufeat, efeat, out);
-      } else if (out->dtype.code == kDGLFloat && out->dtype.bits == 16) {
+            op, bcast, csc, ufeat, efeat, out);
+      } else if (out->dtype.code == kDGLFloat && out->dtype.bits == 64) {
+        Edge_softmax_csr_forward<kDGLAscend, IdType, double>(
+            op, bcast, csc, ufeat, efeat, out);
+      } else if ((out->dtype.code == kDGLFloat || out->dtype.code == kDGLBfloat) &&
+                 out->dtype.bits == 16) {
         Edge_softmax_csr_forward<kDGLAscend, IdType, uint16_t>(
-            op, bcast, graph->GetCSCMatrix(0), ufeat, efeat, out);
+            op, bcast, csc, ufeat, efeat, out);
       } else {
         LOG(FATAL) << "edge_softmax forward: unsupported dtype on Ascend: code="
                    << out->dtype.code << " bits=" << out->dtype.bits;
@@ -387,13 +430,18 @@ void Edge_softmax_backward(
     });
 #ifdef DGL_USE_ASCEND
   } else if (dev_type == kDGLAscend) {
+    const auto csc = ascend::IncomingCSR(graph, 0, out->ctx);
     ATEN_ID_TYPE_SWITCH(graph->DataType(), IdType, {
       if (out->dtype.code == kDGLFloat && out->dtype.bits == 32) {
         Edge_softmax_csr_backward<kDGLAscend, IdType, float>(
-            op, bcast, graph->GetCSCMatrix(0), out, sds, back_out);
-      } else if (out->dtype.code == kDGLFloat && out->dtype.bits == 16) {
+            op, bcast, csc, out, sds, back_out);
+      } else if (out->dtype.code == kDGLFloat && out->dtype.bits == 64) {
+        Edge_softmax_csr_backward<kDGLAscend, IdType, double>(
+            op, bcast, csc, out, sds, back_out);
+      } else if ((out->dtype.code == kDGLFloat || out->dtype.code == kDGLBfloat) &&
+                 out->dtype.bits == 16) {
         Edge_softmax_csr_backward<kDGLAscend, IdType, uint16_t>(
-            op, bcast, graph->GetCSCMatrix(0), out, sds, back_out);
+            op, bcast, csc, out, sds, back_out);
       } else {
         LOG(FATAL) << "edge_softmax backward: unsupported dtype on Ascend: code="
                    << out->dtype.code << " bits=" << out->dtype.bits;
@@ -420,7 +468,7 @@ void SegmentReduceDispatch(
     NDArray arg) {
   ATEN_XPU_SWITCH_CUDA_ASCEND(feat->ctx.device_type, XPU, "SegmentReduce", {
     ATEN_ID_TYPE_SWITCH(offsets->dtype, IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(feat->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(feat->dtype, Dtype, XPU, "Feature data", {
         SegmentReduce<XPU, IdType, Dtype>(op, feat, offsets, out, arg);
       });
     });
@@ -434,7 +482,7 @@ void SegmentReduceDispatch(
 void ScatterAddDispatch(NDArray feat, NDArray idx, NDArray out) {
   ATEN_XPU_SWITCH_CUDA_ASCEND(feat->ctx.device_type, XPU, "ScatterAdd", {
     ATEN_ID_TYPE_SWITCH(idx->dtype, IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(feat->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(feat->dtype, Dtype, XPU, "Feature data", {
         ScatterAdd<XPU, IdType, Dtype>(feat, idx, out);
       });
     });
@@ -451,7 +499,7 @@ void UpdateGradMinMaxDispatchHetero(
   auto src_id = pair.first;
   ATEN_XPU_SWITCH_CUDA_ASCEND(feat[src_id]->ctx.device_type, XPU, "ScatterAdd", {
     ATEN_ID_TYPE_SWITCH(idx[src_id]->dtype, IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(
           feat[src_id]->dtype, Dtype, XPU, "Feature data", {
             UpdateGradMinMax_hetero<XPU, IdType, Dtype>(
                 graph, op, feat, idx, idx_etype, out);
@@ -464,7 +512,7 @@ void UpdateGradMinMaxDispatchHetero(
 void BackwardSegmentCmpDispatch(NDArray feat, NDArray arg, NDArray out) {
   ATEN_XPU_SWITCH_CUDA_ASCEND(feat->ctx.device_type, XPU, "BackwardSegmentCmp", {
     ATEN_ID_TYPE_SWITCH(arg->dtype, IdType, {
-      ATEN_FLOAT_TYPE_SWITCH_16BITS(feat->dtype, Dtype, XPU, "Feature data", {
+      DGL_FLOAT_TYPE_SWITCH_ASCEND(feat->dtype, Dtype, XPU, "Feature data", {
         BackwardSegmentCmp<XPU, IdType, Dtype>(feat, arg, out);
       });
     });
@@ -487,7 +535,7 @@ std::pair<CSRMatrix, NDArray> CSRMM(
       << "Data types of two edge weights must match.";
 
   std::pair<CSRMatrix, NDArray> ret;
-  ATEN_XPU_SWITCH_CUDA(A.indptr->ctx.device_type, XPU, "CSRMM", {
+  ATEN_XPU_SWITCH_CUDA_ASCEND(A.indptr->ctx.device_type, XPU, "CSRMM", {
     ATEN_ID_TYPE_SWITCH(A.indptr->dtype, IdType, {
       ATEN_FLOAT_TYPE_SWITCH(A_weights->dtype, DType, "Edge weights", {
         ret = CSRMM<XPU, IdType, DType>(A, A_weights, B, B_weights);
@@ -526,7 +574,7 @@ std::pair<CSRMatrix, NDArray> CSRSum(
   }
 
   std::pair<CSRMatrix, NDArray> ret;
-  ATEN_XPU_SWITCH_CUDA(ctx.device_type, XPU, "CSRSum", {
+  ATEN_XPU_SWITCH_CUDA_ASCEND(ctx.device_type, XPU, "CSRSum", {
     ATEN_ID_TYPE_SWITCH(idtype, IdType, {
       ATEN_FLOAT_TYPE_SWITCH(dtype, DType, "Edge weights", {
         ret = CSRSum<XPU, IdType, DType>(A, A_weights);

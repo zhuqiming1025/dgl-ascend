@@ -1,8 +1,8 @@
 // ============================================================================
 // SDDMM Ascend host dispatch for native CSR and COO kernels.
 // ============================================================================
-// FP32/FP64 CSR add/sub/mul/div/copy/dot share sddmm_csr.cc. CSR FP16 is
-// unsupported; COO retains its existing kernel and torch NPU fallback paths.
+// CSR uses tiled FP32/FP64 kernels and the FP32-accumulating message kernel
+// for FP16. COO uses the native copy, binary, dot and general message kernels.
 // ============================================================================
 
 #include <dgl/array.h>
@@ -20,10 +20,10 @@
 #ifdef DGL_USE_ASCEND
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
-#include <Python.h>
-#include <torch/extension.h>
 #include "sddmm_copy_lhs_tiling.h"
 #include "sddmm_csr.h"
+#include "spmm_csr_general.h"
+#include "sparse_launch.h"
 
 
 #ifndef ACLRT_LAUNCH_KERNEL
@@ -144,70 +144,7 @@ static void ComputeSddmmTiling(SddmmTilingData& tiling, uint32_t numEdges,
 namespace dgl {
 namespace aten {
 
-// ============================================================================
-// NPU-native fallback for non-dot ops (add, sub, mul, div, copy_lhs, copy_rhs)
-// Uses torch NPU operations: index_select + element-wise binary ops.
-// All computation stays on NPU, no CPU round-trip.
-// ============================================================================
-
-// Convert DGL NDArray to torch::Tensor (zero-copy, shares memory)
-static at::Tensor NDArrayToTorch(NDArray arr) {
-  auto torch_device = c10::Device(c10::DeviceType::PrivateUse1, arr->ctx.device_id);
-  c10::ScalarType dtype;
-  if (arr->dtype.code == kDGLFloat && arr->dtype.bits == 32) dtype = torch::kFloat32;
-  else if (arr->dtype.code == kDGLFloat && arr->dtype.bits == 16) dtype = torch::kHalf;
-  else if (arr->dtype.code == kDGLFloat && arr->dtype.bits == 64) dtype = torch::kFloat64;
-  else if (arr->dtype.code == kDGLInt && arr->dtype.bits == 32) dtype = torch::kInt32;
-  else if (arr->dtype.code == kDGLInt && arr->dtype.bits == 64) dtype = torch::kInt64;
-  else LOG(FATAL) << "Unsupported dtype: code=" << arr->dtype.code << " bits=" << arr->dtype.bits;
-
-  std::vector<int64_t> shape(arr->shape, arr->shape + arr->ndim);
-  auto options = torch::TensorOptions().dtype(dtype).device(torch_device);
-  return torch::from_blob(arr->data, shape, options);
-}
-
-// Convert torch::Tensor back to DGL NDArray (zero-copy)
-static NDArray TorchToNDArray(at::Tensor tensor, DGLContext ctx) {
-  std::vector<int64_t> shape(tensor.sizes().begin(), tensor.sizes().end());
-  DGLDataType dtype;
-  auto scalar_type = tensor.scalar_type();
-  if (scalar_type == torch::kFloat32) { dtype.code = kDGLFloat; dtype.bits = 32; }
-  else if (scalar_type == torch::kHalf) { dtype.code = kDGLFloat; dtype.bits = 16; }
-  else if (scalar_type == torch::kFloat64) { dtype.code = kDGLFloat; dtype.bits = 64; }
-  else if (scalar_type == torch::kInt32) { dtype.code = kDGLInt; dtype.bits = 32; }
-  else if (scalar_type == torch::kInt64) { dtype.code = kDGLInt; dtype.bits = 64; }
-  else LOG(FATAL) << "Unsupported torch dtype";
-  dtype.lanes = 1;
-
-  // Create NDArray that wraps the torch tensor's data pointer
-  NDArray ret = NDArray::Empty(shape, dtype, ctx);
-  // Copy data from torch tensor to NDArray
-  ASCEND_CALL(aclrtMemcpy(ret->data, ret.GetSize(),
-                           tensor.data_ptr(), tensor.nbytes(),
-                           ACL_MEMCPY_DEVICE_TO_DEVICE));
-  return ret;
-}
-
-// Get the index array for a given target (0=src, 1=edge, 2=dst)
-// Returns a torch::Tensor suitable for index_select
-static at::Tensor GetTargetIndex(const COOMatrix& coo, int target, int64_t num_edges) {
-  auto torch_device = c10::Device(c10::DeviceType::PrivateUse1, coo.row->ctx.device_id);
-  if (target == 0) {
-    // src = coo.row
-    return NDArrayToTorch(coo.row);
-  } else if (target == 2) {
-    // dst = coo.col
-    return NDArrayToTorch(coo.col);
-  } else {
-    // edge = [0, 1, ..., num_edges-1]
-    return torch::arange(0, num_edges,
-                         torch::TensorOptions().dtype(torch::kInt32).device(torch_device));
-  }
-}
-
-// NPU-native SDDMMCoo for non-dot ops
-// Pure aclrtMemcpy implementation - NO torch API, NO GIL needed
-// Avoids stream sync issues between PyTorch NPU stream and DGL stream
+// Vector kernels for two-dimensional features with implicit edge IDs.
 template <typename IdType, typename DType>
 void SDDMMCooNPUFallback(const std::string& op, const BcastOff& bcast,
                          const COOMatrix& coo, NDArray lhs, NDArray rhs,
@@ -218,8 +155,7 @@ void SDDMMCooNPUFallback(const std::string& op, const BcastOff& bcast,
   DGLContext ctx = out->ctx;
   ASCEND_CALL(aclrtSetDevice(ctx.device_id));
 
-  // Get stream (use DGL stream, not PyTorch stream)
-  aclrtStream stream = nullptr;
+  auto stream = runtime::getCurrentAscendStream();
 
   // For copy_lhs/copy_rhs: use NPU-native gather kernel
   if (op == "copy_lhs" || op == "copy_rhs") {
@@ -280,7 +216,6 @@ void SDDMMCooNPUFallback(const std::string& op, const BcastOff& bcast,
                              sizeof(SddmmCopyLhsTilingData), ACL_MEMCPY_HOST_TO_DEVICE));
 
     // Launch kernel
-    aclrtStream stream = nullptr;
     uint32_t blockDim = tiling.blockDim;
     aclError launch_err = ACLRT_LAUNCH_KERNEL(sddmm_copy_lhs_kernel)(
         blockDim, stream, feat->data, idx->data, out->data, tilingDev);
@@ -297,8 +232,10 @@ void SDDMMCooNPUFallback(const std::string& op, const BcastOff& bcast,
     if (op == "add") binaryOp = 0;
     else if (op == "sub") binaryOp = 1;
     else if (op == "mul") binaryOp = 2;
-    else if (op == "div") binaryOp = 3;
-    else LOG(FATAL) << "Unsupported op: " << op;
+    else {
+      CHECK_EQ(op, "div") << "Unsupported COO SDDMM operation";
+      binaryOp = 3;
+    }
 
     // Get index arrays for lhs and rhs targets
     NDArray idx_lhs, idx_rhs;
@@ -365,7 +302,6 @@ void SDDMMCooNPUFallback(const std::string& op, const BcastOff& bcast,
     ASCEND_CALL(aclrtMemcpy(tilingDev, sizeof(SddmmBinaryTilingData), &tiling,
                              sizeof(SddmmBinaryTilingData), ACL_MEMCPY_HOST_TO_DEVICE));
 
-    aclrtStream stream = nullptr;
     uint32_t blockDim = tiling.blockDim;
     aclError launch_err = ACLRT_LAUNCH_KERNEL(sddmm_binary_kernel)(
         blockDim, stream, lhs->data, rhs->data,
@@ -395,7 +331,6 @@ void SDDMMCooAscend(const BcastOff& bcast, const COOMatrix& coo,
 
   const IdType* row_ptr = coo.row.Ptr<IdType>();
   const IdType* col_ptr = coo.col.Ptr<IdType>();
-  bool has_idx = !IsNullArray(coo.data);
 
   // Get edge count and feature dim
   int64_t num_edges = coo.row->shape[0];
@@ -409,7 +344,7 @@ void SDDMMCooAscend(const BcastOff& bcast, const COOMatrix& coo,
   ASCEND_CALL(aclrtSetDevice(ctx.device_id));
 
   // Get stream
-  aclrtStream stream = nullptr;
+  auto stream = runtime::getCurrentAscendStream();
 
   // Get vector core count
   int64_t coreNum = 0;
@@ -438,8 +373,7 @@ void SDDMMCooAscend(const BcastOff& bcast, const COOMatrix& coo,
   ASCEND_CALL(aclrtMemcpy(tilingDev, sizeof(SddmmTilingData), &tiling,
                           sizeof(SddmmTilingData), ACL_MEMCPY_HOST_TO_DEVICE));
 
-  // Get row/col arrays — if has_idx, we need to use coo.data as edge map
-  // For u_dot_v, we use row as src index and col as dst index directly
+  // The caller selects this dot kernel for implicit edge IDs.
   void* row_data = const_cast<void*>(static_cast<const void*>(row_ptr));
   void* col_data = const_cast<void*>(static_cast<const void*>(col_ptr));
   void* lhs_data = lhs->data;
@@ -465,142 +399,55 @@ void SDDMMCooAscend(const BcastOff& bcast, const COOMatrix& coo,
   ASCEND_CALL(aclrtFree(tilingDev));
 }
 
-// Helper: cast int64 COO index arrays to int32 (NPU kernel only supports int32)
-// Arrays may be on NPU device, so copy to CPU, cast, copy back.
-static COOMatrix CastCOOToInt32(const COOMatrix& coo) {
-  DGLDataType int32_type{kDGLInt, 32, 1};
-  DGLContext cpu_ctx{kDGLCPU, 0};
-
-  // Copy row to CPU if on NPU
-  NDArray row_cpu = (coo.row->ctx.device_type == kDGLCPU)
-                        ? coo.row
-                        : coo.row.CopyTo(cpu_ctx);
-  NDArray col_cpu = (coo.col->ctx.device_type == kDGLCPU)
-                        ? coo.col
-                        : coo.col.CopyTo(cpu_ctx);
-
-  int64_t nnz = coo.row->shape[0];
-  NDArray row32_cpu = NDArray::Empty({nnz}, int32_type, cpu_ctx);
-  NDArray col32_cpu = NDArray::Empty({nnz}, int32_type, cpu_ctx);
-
-  const int64_t* row_src = static_cast<const int64_t*>(row_cpu->data);
-  const int64_t* col_src = static_cast<const int64_t*>(col_cpu->data);
-  int32_t* row_dst = static_cast<int32_t*>(row32_cpu->data);
-  int32_t* col_dst = static_cast<int32_t*>(col32_cpu->data);
-  for (int64_t i = 0; i < nnz; ++i) {
-    CHECK_LE(row_src[i], 0x7FFFFFFFL) << "int32 overflow in COO row index";
-    CHECK_LE(col_src[i], 0x7FFFFFFFL) << "int32 overflow in COO col index";
-    row_dst[i] = static_cast<int32_t>(row_src[i]);
-    col_dst[i] = static_cast<int32_t>(col_src[i]);
+// The vector kernels handle dense, unpermuted feature rows in int32 COO.
+template <int XPU, typename Id, typename T>
+void SDDMMCoo(
+    const std::string& op, const BcastOff& bcast, const COOMatrix& coo,
+    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
+  if (out.NumElements() == 0) return;
+  if (out->dtype.code == kDGLFloat && sizeof(Id) == 4 && sizeof(T) <= 4 && IsNullArray(coo.data) &&
+      !bcast.use_bcast && lhs->ndim <= 2 && rhs->ndim <= 2 &&
+      lhs.NumElements() <= INT32_MAX && rhs.NumElements() <= INT32_MAX &&
+      out.NumElements() <= INT32_MAX && bcast.reduce_size <= 1024 &&
+      bcast.out_len <= 1024) {
+    if (op == "dot" && lhs_target == 0 && rhs_target == 2) {
+      SDDMMCooAscend<Id, T>(bcast, coo, lhs, rhs, out, lhs_target, rhs_target);
+      return;
+    }
+    if (op != "dot") {
+      SDDMMCooNPUFallback<Id, T>(op, bcast, coo, lhs, rhs, out, lhs_target, rhs_target);
+      return;
+    }
   }
-
-  // Copy back to original device context
-  NDArray row32 = row32_cpu.CopyTo(coo.row->ctx);
-  NDArray col32 = col32_cpu.CopyTo(coo.col->ctx);
-
-  return COOMatrix(coo.num_rows, coo.num_cols, row32, col32, coo.data,
-                   coo.row_sorted, coo.col_sorted);
+  SDDMMCooGeneral(op, bcast, coo, lhs, rhs, out, lhs_target, rhs_target);
 }
 
-// ============================================================================
-// Template specializations — SDDMMCoo<kDGLAscend, ...>
-// ============================================================================
-template <>
-void SDDMMCoo<kDGLAscend, int32_t, float>(
-    const std::string& op, const BcastOff& bcast, const COOMatrix& coo,
-    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
-  if (op != "dot") {
-    SDDMMCooNPUFallback<int32_t, float>(op, bcast, coo, lhs, rhs, out, lhs_target, rhs_target);
-    return;
+#define INSTANTIATE_COO(Id, T)                                  \
+  template void SDDMMCoo<kDGLAscend, Id, T>(                     \
+      const std::string&, const BcastOff&, const COOMatrix&,     \
+      NDArray, NDArray, NDArray, int, int);
+INSTANTIATE_COO(int32_t, float)
+INSTANTIATE_COO(int64_t, float)
+INSTANTIATE_COO(int32_t, uint16_t)
+INSTANTIATE_COO(int64_t, uint16_t)
+INSTANTIATE_COO(int32_t, double)
+INSTANTIATE_COO(int64_t, double)
+#undef INSTANTIATE_COO
+
+#define SDDMMCSR_DEFINE(Id, T)                                                \
+  template <>                                                                 \
+  void SDDMMCsr<kDGLAscend, Id, T>(                                           \
+      const std::string& op, const BcastOff& bcast, const CSRMatrix& csr,     \
+      NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) { \
+    SDDMMCsrAscend(op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target);     \
   }
-  SDDMMCooAscend<int32_t, float>(bcast, coo, lhs, rhs, out, lhs_target, rhs_target);
-}
-
-template <>
-void SDDMMCoo<kDGLAscend, int32_t, uint16_t>(
-    const std::string& op, const BcastOff& bcast, const COOMatrix& coo,
-    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
-  if (op != "dot") {
-    SDDMMCooNPUFallback<int32_t, uint16_t>(op, bcast, coo, lhs, rhs, out, lhs_target, rhs_target);
-    return;
-  }
-  SDDMMCooAscend<int32_t, uint16_t>(bcast, coo, lhs, rhs, out, lhs_target, rhs_target);
-}
-
-// int64 index: cast to int32 and delegate
-template <>
-void SDDMMCoo<kDGLAscend, int64_t, float>(
-    const std::string& op, const BcastOff& bcast, const COOMatrix& coo,
-    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
-  if (op != "dot") {
-    SDDMMCooNPUFallback<int64_t, float>(op, bcast, coo, lhs, rhs, out, lhs_target, rhs_target);
-    return;
-  }
-  COOMatrix coo32 = CastCOOToInt32(coo);
-  SDDMMCooAscend<int32_t, float>(bcast, coo32, lhs, rhs, out, lhs_target, rhs_target);
-}
-
-template <>
-void SDDMMCoo<kDGLAscend, int64_t, uint16_t>(
-    const std::string& op, const BcastOff& bcast, const COOMatrix& coo,
-    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
-  if (op != "dot") {
-    SDDMMCooNPUFallback<int64_t, uint16_t>(op, bcast, coo, lhs, rhs, out, lhs_target, rhs_target);
-    return;
-  }
-  COOMatrix coo32 = CastCOOToInt32(coo);
-  SDDMMCooAscend<int32_t, uint16_t>(bcast, coo32, lhs, rhs, out, lhs_target, rhs_target);
-}
-
-template <>
-void SDDMMCoo<kDGLAscend, int32_t, double>(
-    const std::string& op, const BcastOff& bcast, const COOMatrix& coo,
-    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
-  SDDMMCooNPUFallback<int32_t, double>(op, bcast, coo, lhs, rhs, out, lhs_target, rhs_target);
-}
-
-template <>
-void SDDMMCoo<kDGLAscend, int64_t, double>(
-    const std::string& op, const BcastOff& bcast, const COOMatrix& coo,
-    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
-  SDDMMCooNPUFallback<int64_t, double>(op, bcast, coo, lhs, rhs, out, lhs_target, rhs_target);
-}
-
-// ============================================================================
-// Template specializations — SDDMMCsr<kDGLAscend, ...>
-// FP32/FP64 operations share the native CSR implementation.
-// ============================================================================
-template <>
-void SDDMMCsr<kDGLAscend, int32_t, float>(
-    const std::string& op, const BcastOff& bcast, const CSRMatrix& csr,
-    NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
-  SDDMMCsrAscend(op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target);
-}
-
-template <>
-void SDDMMCsr<kDGLAscend, int32_t, double>(const std::string& op, const BcastOff& bcast, const CSRMatrix& csr, NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
-  SDDMMCsrAscend(op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target);
-}
-
-template <>
-void SDDMMCsr<kDGLAscend, int64_t, float>(const std::string& op, const BcastOff& bcast, const CSRMatrix& csr, NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
-  SDDMMCsrAscend(op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target);
-}
-
-template <>
-void SDDMMCsr<kDGLAscend, int64_t, double>(const std::string& op, const BcastOff& bcast, const CSRMatrix& csr, NDArray lhs, NDArray rhs, NDArray out, int lhs_target, int rhs_target) {
-  SDDMMCsrAscend(op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target);
-}
-
-template <>
-void SDDMMCsr<kDGLAscend, int32_t, uint16_t>(const std::string&, const BcastOff&, const CSRMatrix&, NDArray, NDArray, NDArray, int, int) {
-  throw dmlc::Error("Ascend SDDMMCsr does not support float16 (FP16).");
-}
-
-template <>
-void SDDMMCsr<kDGLAscend, int64_t, uint16_t>(const std::string&, const BcastOff&, const CSRMatrix&, NDArray, NDArray, NDArray, int, int) {
-  throw dmlc::Error("Ascend SDDMMCsr does not support float16 (FP16).");
-}
+SDDMMCSR_DEFINE(int32_t, uint16_t)
+SDDMMCSR_DEFINE(int64_t, uint16_t)
+SDDMMCSR_DEFINE(int32_t, float)
+SDDMMCSR_DEFINE(int64_t, float)
+SDDMMCSR_DEFINE(int32_t, double)
+SDDMMCSR_DEFINE(int64_t, double)
+#undef SDDMMCSR_DEFINE
 
 // Heterogeneous CSR dispatch only adds relation/type selection. All seven
 // operations reuse the same single-relation tiling, kernels and dtype checks.
@@ -655,61 +502,34 @@ SDDMMCSR_DEFINE_HETERO(int32_t, uint16_t)
 SDDMMCSR_DEFINE_HETERO(int64_t, uint16_t)
 #undef SDDMMCSR_DEFINE_HETERO
 
-// Heterogeneous COO dispatch retains its existing unsupported status.
-template <>
-void SDDMMCooHetero<kDGLAscend, int32_t, float>(
-    const std::string&, const BcastOff&,
-    const std::vector<COOMatrix>&,
-    const std::vector<NDArray>&, const std::vector<NDArray>&,
-    std::vector<NDArray>, int, int,
-    const std::vector<dgl_type_t>&, const std::vector<dgl_type_t>&) {
-  LOG(FATAL) << "Ascend SDDMM Hetero not yet implemented";
+// Reuse single-relation tiling, with relation-local feature shapes and IDs.
+template <int XPU, typename Id, typename T>
+void SDDMMCooHetero(
+    const std::string& op, const BcastOff&, const std::vector<COOMatrix>& graphs,
+    const std::vector<NDArray>& lhs, const std::vector<NDArray>& rhs,
+    std::vector<NDArray> out, int lhs_target, int rhs_target,
+    const std::vector<dgl_type_t>& lhs_ids, const std::vector<dgl_type_t>& rhs_ids) {
+  for (size_t etype = 0; etype < graphs.size(); ++etype) {
+    NDArray l = op == "copy_rhs" ? NullArray() : lhs[lhs_ids[etype]];
+    NDArray r = op == "copy_lhs" ? NullArray() : rhs[rhs_ids[etype]];
+    SDDMMCoo<XPU, Id, T>(op, CalcBcastOff(op, l, r), graphs[etype], l, r,
+                         out[etype], lhs_target, rhs_target);
+  }
 }
-template <>
-void SDDMMCooHetero<kDGLAscend, int32_t, uint16_t>(
-    const std::string&, const BcastOff&,
-    const std::vector<COOMatrix>&,
-    const std::vector<NDArray>&, const std::vector<NDArray>&,
-    std::vector<NDArray>, int, int,
-    const std::vector<dgl_type_t>&, const std::vector<dgl_type_t>&) {
-  LOG(FATAL) << "Ascend SDDMM Hetero not yet implemented";
-}
-template <>
-void SDDMMCooHetero<kDGLAscend, int32_t, double>(
-    const std::string&, const BcastOff&,
-    const std::vector<COOMatrix>&,
-    const std::vector<NDArray>&, const std::vector<NDArray>&,
-    std::vector<NDArray>, int, int,
-    const std::vector<dgl_type_t>&, const std::vector<dgl_type_t>&) {
-  LOG(FATAL) << "Ascend SDDMM Hetero not yet implemented";
-}
-template <>
-void SDDMMCooHetero<kDGLAscend, int64_t, float>(
-    const std::string&, const BcastOff&,
-    const std::vector<COOMatrix>&,
-    const std::vector<NDArray>&, const std::vector<NDArray>&,
-    std::vector<NDArray>, int, int,
-    const std::vector<dgl_type_t>&, const std::vector<dgl_type_t>&) {
-  LOG(FATAL) << "Ascend SDDMM Hetero not yet implemented";
-}
-template <>
-void SDDMMCooHetero<kDGLAscend, int64_t, uint16_t>(
-    const std::string&, const BcastOff&,
-    const std::vector<COOMatrix>&,
-    const std::vector<NDArray>&, const std::vector<NDArray>&,
-    std::vector<NDArray>, int, int,
-    const std::vector<dgl_type_t>&, const std::vector<dgl_type_t>&) {
-  LOG(FATAL) << "Ascend SDDMM Hetero not yet implemented";
-}
-template <>
-void SDDMMCooHetero<kDGLAscend, int64_t, double>(
-    const std::string&, const BcastOff&,
-    const std::vector<COOMatrix>&,
-    const std::vector<NDArray>&, const std::vector<NDArray>&,
-    std::vector<NDArray>, int, int,
-    const std::vector<dgl_type_t>&, const std::vector<dgl_type_t>&) {
-  LOG(FATAL) << "Ascend SDDMM Hetero not yet implemented";
-}
+
+#define INSTANTIATE_COO_HETERO(Id, T)                                  \
+  template void SDDMMCooHetero<kDGLAscend, Id, T>(                      \
+      const std::string&, const BcastOff&, const std::vector<COOMatrix>&, \
+      const std::vector<NDArray>&, const std::vector<NDArray>&,         \
+      std::vector<NDArray>, int, int, const std::vector<dgl_type_t>&,   \
+      const std::vector<dgl_type_t>&);
+INSTANTIATE_COO_HETERO(int32_t, float)
+INSTANTIATE_COO_HETERO(int64_t, float)
+INSTANTIATE_COO_HETERO(int32_t, uint16_t)
+INSTANTIATE_COO_HETERO(int64_t, uint16_t)
+INSTANTIATE_COO_HETERO(int32_t, double)
+INSTANTIATE_COO_HETERO(int64_t, double)
+#undef INSTANTIATE_COO_HETERO
 
 } // namespace aten
 } // namespace dgl

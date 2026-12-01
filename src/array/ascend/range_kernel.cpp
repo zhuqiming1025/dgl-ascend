@@ -1,131 +1,36 @@
-#include "kernel_operator.h"
+#include "vector_id.h"
 
 using namespace AscendC;
 
-constexpr uint32_t TILE_SIZE = 1024;
+namespace {
+constexpr uint32_t kTile = 1024;
 
-// =============== int32 版本 ===============
-class KernelRangeI32 {
-public:
-    __aicore__ inline void Init(GM_ADDR dst, GM_ADDR tiling_ptr) {
-        KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-
-        GlobalTensor<uint32_t> tilingGm;
-        tilingGm.SetGlobalBuffer((__gm__ uint32_t*)tiling_ptr, 3);
-        this->n = tilingGm.GetValue(0);
-        this->low = static_cast<int32_t>(tilingGm.GetValue(2));
-
-        uint32_t block_id = GetBlockIdx();
-        uint32_t block_num = GetBlockNum();
-        uint32_t chunk = (n + block_num - 1) / block_num;
-        this->start = block_id * chunk;
-        this->end = (start + chunk > n) ? n : start + chunk;
-
-        pipe.InitBuffer(tileBuf, TILE_SIZE * sizeof(int32_t));
-        dstGm.SetGlobalBuffer((__gm__ int32_t*)dst, n);
-    }
-
-    __aicore__ inline void Process() {
-        auto tile = tileBuf.Get<int32_t>();
-        uint32_t offset = start;
-        int32_t base = low + static_cast<int32_t>(start);
-
-        while (offset < end) {
-            uint32_t tile_len = end - offset;
-            if (tile_len > TILE_SIZE) tile_len = TILE_SIZE;
-
-            for (uint32_t i = 0; i < tile_len; i++) {
-                tile.SetValue(i, base + static_cast<int32_t>(i));
-            }
-
-            DataCopyExtParams copyParams{1,
-                static_cast<uint32_t>(tile_len * sizeof(int32_t)), 0, 0, 0};
-            DataCopyPad(dstGm[offset], tile, copyParams);
-
-            offset += tile_len;
-            base += static_cast<int32_t>(tile_len);
-        }
-    }
-
-private:
-    AscendC::TPipe pipe;
-    TBuf<TPosition::VECCALC> tileBuf;
-    GlobalTensor<int32_t> dstGm;
-    uint32_t n, start, end;
-    int32_t low;
-};
-
-
-// =============== int64 版本 ===============
-class KernelRangeI64 {
-public:
-    __aicore__ inline void Init(GM_ADDR dst, GM_ADDR tiling_ptr) {
-        KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-
-        GlobalTensor<uint32_t> tilingGm;
-        tilingGm.SetGlobalBuffer((__gm__ uint32_t*)tiling_ptr, 3);
-        this->n = tilingGm.GetValue(0);
-        this->low = (static_cast<int64_t>(tilingGm.GetValue(1)) << 32) |
-                    static_cast<int64_t>(tilingGm.GetValue(2));
-
-        uint32_t block_id = GetBlockIdx();
-        uint32_t block_num = GetBlockNum();
-        uint32_t chunk = (n + block_num - 1) / block_num;
-        this->start = block_id * chunk;
-        this->end = (start + chunk > n) ? n : start + chunk;
-
-        pipe.InitBuffer(tileBuf, TILE_SIZE * sizeof(int64_t));
-        dstGm.SetGlobalBuffer((__gm__ int64_t*)dst, n);
-    }
-
-    __aicore__ inline void Process() {
-        auto tile = tileBuf.Get<int64_t>();
-        uint32_t offset = start;
-        int64_t base = low + static_cast<int64_t>(start);
-
-        while (offset < end) {
-            uint32_t tile_len = end - offset;
-            if (tile_len > TILE_SIZE) tile_len = TILE_SIZE;
-
-            for (uint32_t i = 0; i < tile_len; i++) {
-                tile.SetValue(i, base + static_cast<int64_t>(i));
-            }
-
-            DataCopyExtParams copyParams{1,
-                static_cast<uint32_t>(tile_len * sizeof(int64_t)), 0, 0, 0};
-            DataCopyPad(dstGm[offset], tile, copyParams);
-
-            offset += tile_len;
-            base += static_cast<int64_t>(tile_len);
-        }
-    }
-
-private:
-    AscendC::TPipe pipe;
-    TBuf<TPosition::VECCALC> tileBuf;
-    GlobalTensor<int64_t> dstGm;
-    uint32_t n, start, end;
-    int64_t low;
-};
-
-
-
+template <typename T>
+__aicore__ inline void RunRange(GM_ADDR dst, uint64_t length, uint64_t first) {
+  GlobalTensor<T> out;
+  out.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(dst));
+  TPipe pipe;
+  TQue<TPosition::VECOUT, 1> queue;
+  pipe.InitBuffer(queue, 1, kTile * sizeof(T));
+  for (uint64_t i = static_cast<uint64_t>(GetBlockIdx()) * kTile; i < length;
+       i += static_cast<uint64_t>(GetBlockNum()) * kTile) {
+    auto count = static_cast<uint32_t>(length - i < kTile ? length - i : kTile);
+    auto tile = queue.AllocTensor<T>();
+    dgl_ascend::Range(tile, static_cast<T>(first + i), count);
+    queue.EnQue(tile);
+    auto ready = queue.DeQue<T>();
+    DataCopyPad(
+        out[i], ready, {1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0});
+    queue.FreeTensor(ready);
+  }
+}
+}  // namespace
 
 extern "C" __global__ __aicore__ void range(
-    GM_ADDR dst, GM_ADDR tiling_ptr) {
-  // Single entry + dtype_bytes branch: avoids the K_TYPE_AIV multi-function
-  // meta-section numbering bug (CANN 9.0.0: 2nd function's meta section _0
-  // vs symbol _1 mismatch -> registration 107000).
-  GlobalTensor<uint32_t> tilingGm;
-  tilingGm.SetGlobalBuffer((__gm__ uint32_t*)tiling_ptr, 4);
-  uint32_t dtype_bytes = tilingGm.GetValue(3);
-  if (dtype_bytes == 4) {
-    KernelRangeI32 op;
-    op.Init(dst, tiling_ptr);
-    op.Process();
-  } else {
-    KernelRangeI64 op;
-    op.Init(dst, tiling_ptr);
-    op.Process();
-  }
+    GM_ADDR dst, uint64_t length, uint64_t first, uint32_t bytes) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  if (bytes == 4)
+    RunRange<int32_t>(dst, length, first);
+  else
+    RunRange<int64_t>(dst, length, first);
 }

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "../array_op.h"
+#include "sparse_launch.h"
 #include "../../runtime/workspace.h"
 
 extern "C" uint32_t aclrtlaunch_coo_getData_and_indices(
@@ -33,15 +34,13 @@ namespace aten {
 namespace impl {
 namespace {
 
-constexpr uint32_t TileLength = 256;
 constexpr uint32_t DefaultMatchesPerQuery = 8;
 constexpr uint32_t MatchCountSlotElements = 32 / sizeof(uint64_t);
 
 // Keep the field order identical to the kernel-side structure.
 struct COOGetDataAndIndicesTiling {
-  uint32_t nnz;
-  uint32_t tileCount;
-  uint32_t queryCount;
+  uint64_t nnz;
+  uint64_t queryCount;
   uint32_t hasData;
 };
 
@@ -80,8 +79,6 @@ std::vector<NDArray> COOGetDataAndIndicesAscend(
   }
 
   const uint64_t queryCount = static_cast<uint64_t>(len);
-  // 处理 nnz 个元素需要多少个 tile
-  const uint64_t tileCount = (static_cast<uint64_t>(nnz) + TileLength - 1) / TileLength;
 
   CheckAcl(aclrtSetDevice(ctx.device_id), "aclrtSetDevice");
   const aclrtStream stream = dgl::runtime::getCurrentAscendStream();
@@ -98,6 +95,7 @@ std::vector<NDArray> COOGetDataAndIndicesAscend(
   }
 
   // 分配 match 空间
+  CHECK_LE(queryCount, std::numeric_limits<uint64_t>::max() / DefaultMatchesPerQuery);
   const uint64_t resultElements = queryCount * DefaultMatchesPerQuery;
   const size_t resultBytes = QueryBytes(resultElements, sizeof(IdType));
   const size_t offsetBytes = QueryBytes(static_cast<uint64_t>(blockDim) + 1, sizeof(uint64_t));
@@ -109,9 +107,7 @@ std::vector<NDArray> COOGetDataAndIndicesAscend(
   std::vector<uint64_t> matchCounts(static_cast<size_t>(matchCountElements), 0);
 
   COOGetDataAndIndicesTiling tiling{
-      static_cast<uint32_t>(nnz),
-      static_cast<uint32_t>(tileCount),
-      static_cast<uint32_t>(queryCount),
+      static_cast<uint64_t>(nnz), queryCount,
       hasData ? 1U : 0U};
 
   auto* device = dgl::runtime::DeviceAPI::Get(ctx);
@@ -128,27 +124,30 @@ std::vector<NDArray> COOGetDataAndIndicesAscend(
   void* offsetsDeV = offsetsWorkspace.get();
   void* matchCountsDeV = matchCountsWorkspace.get();
   void* tilingDeV = tilingWorkspace.get();
-  void* cooDataDeV = hasData ? coo.data->data : nullptr;
-
-  // Operations 0/1 match int32/int64; operations 2/3 gather int32/int64.
   const uint32_t type_operation = std::is_same<IdType, int32_t>::value ? 0U : 1U;
+  auto match = [&](uint32_t operation, void* out_rows, void* out_cols,
+                   void* out_data, void* exact_offsets) {
+    return aclrtlaunch_coo_getData_and_indices(
+        blockDim, stream, operation, ascend::SparsePointer(coo.row),
+        ascend::SparsePointer(coo.col), ascend::SparsePointer(rows),
+        ascend::SparsePointer(cols), hasData ? ascend::SparsePointer(coo.data) : nullptr,
+        out_rows, matchCountsDeV, out_cols, out_data, exact_offsets, tilingDeV);
+  };
 
   CheckAcl(aclrtMemcpy(tilingDeV, sizeof(tiling), &tiling, sizeof(tiling), ACL_MEMCPY_HOST_TO_DEVICE), "aclrtMemcpy tiling H2D");
-  const aclError match_status = aclrtlaunch_coo_getData_and_indices(
-      blockDim, stream, type_operation,
-      coo.row->data, coo.col->data,
-      rows->data, cols->data,
-      cooDataDeV, matchRowsDev, matchCountsDeV,
-      matchColsDeV, matchDataDeV, nullptr, tilingDeV);
-  CheckAcl(match_status, "COOGetDataAndIndices match launch");
+  CheckAcl(match(type_operation, matchRowsDev, matchColsDeV, matchDataDeV, nullptr),
+           "COOGetDataAndIndices match launch");
   CheckAcl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream after match");
   CheckAcl(aclrtMemcpy(matchCounts.data(), matchCountBytes, matchCountsDeV, matchCountBytes, ACL_MEMCPY_DEVICE_TO_HOST), "aclrtMemcpy match counts D2H");
 
+  bool needs_exact_output = false;
   for (uint32_t block = 0; block < blockDim; ++block) {
     const uint64_t query_begin = queryCount * block / blockDim;
     const uint64_t query_end = queryCount * (block + 1) / blockDim;
     const uint64_t default_capacity = (query_end - query_begin) * DefaultMatchesPerQuery;
     const uint64_t count = matchCounts[static_cast<uint64_t>(block) * MatchCountSlotElements];
+    needs_exact_output |= count > default_capacity;
+    CHECK_LE(count, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - offsets[block]);
     offsets[block + 1] = offsets[block] + count;
   }
 
@@ -166,13 +165,19 @@ std::vector<NDArray> COOGetDataAndIndicesAscend(
   NDArray outCols = NDArray::Empty({output_length}, coo.row->dtype, ctx);
   NDArray outData = NDArray::Empty({output_length}, coo.row->dtype, ctx);
 
-  const aclError gather_status = aclrtlaunch_coo_getData_and_indices(
-      blockDim, stream, type_operation + 2U,
-      matchRowsDev, matchColsDeV, nullptr, nullptr,
-      matchDataDeV, nullptr, offsetsDeV,
-      outRows->data, outCols->data, outData->data, tilingDeV);
-
-  CheckAcl(gather_status, "COOGetDataAndIndices gather launch");
+  if (needs_exact_output) {
+    // A high-multiplicity query exhausted its block's provisional workspace.
+    // Repeat the match directly into disjoint slices of the final outputs.
+    CheckAcl(match(type_operation + 4U, outRows->data, outCols->data, outData->data,
+                   offsetsDeV), "COOGetDataAndIndices exact match launch");
+  } else {
+    CheckAcl(aclrtlaunch_coo_getData_and_indices(
+        blockDim, stream, type_operation + 2U,
+        matchRowsDev, matchColsDeV, nullptr, nullptr,
+        matchDataDeV, nullptr, offsetsDeV,
+        outRows->data, outCols->data, outData->data, tilingDeV),
+        "COOGetDataAndIndices gather launch");
+  }
   CheckAcl(aclrtSynchronizeStream(stream),"aclrtSynchronizeStream after gather");
   return {outRows, outCols, outData};
 }

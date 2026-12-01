@@ -1096,3 +1096,13 @@ extern "C" __global__ __aicore__ void edge_softmax_kernel(GM_ADDR efeat, GM_ADDR
     op.Init(efeat, indptr, out, gradOut, gradEfeat, (__gm__ EdgeSoftmaxTilingData*)tiling);
     op.Process();
 }
+
+#include "edge_softmax_general.h"
+
+extern "C" __global__ __aicore__ void edge_softmax_general(
+    GM_ADDR ptr, GM_ADDR ids, GM_ADDR in, GM_ADDR grad, GM_ADDR out, GM_ADDR tiling) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    const auto& t = *reinterpret_cast<const __gm__ EdgeSoftmaxGeneralTiling*>(tiling);
+    if (t.indexBits == 32) DispatchSoftmaxTiles<int32_t>(ptr, ids, in, grad, out, t);
+    else DispatchSoftmaxTiles<int64_t>(ptr, ids, in, grad, out, t);
+}

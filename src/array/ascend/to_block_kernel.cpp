@@ -52,11 +52,11 @@ class KernelDedupHashBuild {
 
   __aicore__ inline void Process() {
     // Initialize hash table to empty (-1 sentinel)
-    for (uint32_t i = 0; i < hash_capacity_; ++i) {
-      keys_.SetValue(i, static_cast<IdT>(kToBlockEmptyKey));
-      vals_.SetValue(i, static_cast<IdT>(kToBlockEmptyKey));
-    }
-    // Scalar writes of the hash table must be visible before any DMA read.
+    const uint32_t words = hash_capacity_ * sizeof(IdT) / sizeof(int32_t);
+    static_assert(kToBlockEmptyKey == -1, "hash sentinel must have all bits set");
+    Duplicate(keys_.template ReinterpretCast<int32_t>(), int32_t{-1}, words);
+    Duplicate(vals_.template ReinterpretCast<int32_t>(), int32_t{-1}, words);
+    // The probes read the initialized vector buffers on the scalar pipe.
     AscendC::PipeBarrier<PIPE_ALL>();
 
     IdT next_local = 0;

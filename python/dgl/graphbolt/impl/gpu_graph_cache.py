@@ -1,5 +1,10 @@
 """HugeCTR gpu_cache wrapper for graphbolt."""
+
+from threading import RLock
+
 import torch
+
+from .npu_cache import cache_device, DeviceResult, NpuGraphCache
 
 
 class GPUGraphCache(object):
@@ -19,18 +24,46 @@ class GPUGraphCache(object):
         The dtypes of the edge tensors that are going to be cached.
     has_original_edge_ids : bool
         Whether the graph to be cached has original edge ids.
+    device : torch.device, optional
+        An explicit NPU device binds the cache to that card. Pinned graphs
+        without a binding allocate a cache on each sampling NPU on demand.
     """
 
     def __init__(
-        self, num_edges, threshold, indptr_dtype, dtypes, has_original_edge_ids
+        self,
+        num_edges,
+        threshold,
+        indptr_dtype,
+        dtypes,
+        has_original_edge_ids,
+        device=None,
     ):
-        major, _ = torch.cuda.get_device_capability()
-        assert (
-            major >= 7
-        ), "GPUGraphCache is supported only on CUDA compute capability >= 70 (Volta)."
-        self._cache = torch.ops.graphbolt.gpu_graph_cache(
-            num_edges, threshold, indptr_dtype, dtypes, has_original_edge_ids
-        )
+        fixed_device = device is not None
+        device = cache_device(device)
+        self._npu = device.type == "npu"
+        if self._npu:
+            self._fixed_device = device if fixed_device else None
+            self._schema = (
+                num_edges,
+                threshold,
+                indptr_dtype,
+                list(dtypes)
+                + ([] if has_original_edge_ids else [indptr_dtype]),
+            )
+            self._devices = {}
+            self._devices_lock = RLock()
+        else:
+            major, _ = torch.cuda.get_device_capability()
+            assert (
+                major >= 7
+            ), "GPUGraphCache is supported only on CUDA compute capability >= 70 (Volta)."
+            self._cache = torch.ops.graphbolt.gpu_graph_cache(
+                num_edges,
+                threshold,
+                indptr_dtype,
+                dtypes,
+                has_original_edge_ids,
+            )
         self.total_miss = 0
         self.total_queries = 0
 
@@ -52,6 +85,20 @@ class GPUGraphCache(object):
             and the second list is the missing edge tensors.
         """
         self.total_queries += keys.shape[0]
+        if self._npu:
+            if keys.device.type != "npu" or (
+                self._fixed_device is not None
+                and keys.device != self._fixed_device
+            ):
+                raise ValueError("Cache queries must be on the cache device")
+            with self._devices_lock:
+                cache = self._devices.get(keys.device)
+                if cache is None:
+                    cache = NpuGraphCache(keys.device, *self._schema)
+                    self._devices[keys.device] = cache
+            missing, replace = cache.query(keys)
+            self.total_miss += missing.numel()
+            return missing, replace
         (
             index,
             position,
@@ -91,6 +138,12 @@ class GPUGraphCache(object):
             on the returned future object. It is undefined behavior to call
             `.wait()` more than once.
         """
+        if self._npu:
+            misses, replace = self.query(keys)
+            yield
+            args = yield misses
+            yield DeviceResult(replace(*args), keys.device)
+            return
         future = self._cache.query_async(keys)
 
         yield

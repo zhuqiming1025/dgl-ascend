@@ -16,6 +16,13 @@
 
 namespace dgl {
 namespace sparse {
+namespace {
+// The three kernels below write into freshly allocated, contiguous outputs.
+// Keep the Torch storage shared with DGL so writes reach the returned tensor.
+runtime::NDArray WritableOutput(const torch::Tensor& tensor) {
+  return runtime::DLPackConvert::FromDLPack(at::toDLPack(tensor));
+}
+}  // namespace
 
 torch::Tensor SpMMNoAutoGrad(
     const c10::intrusive_ptr<SparseMatrix>& sparse_mat,
@@ -33,7 +40,7 @@ torch::Tensor SpMMNoAutoGrad(
   auto ret = torch::zeros(shape, dense_mat.options());
   auto dgl_sparse_val = TorchTensorToDGLArray(sparse_val);
   auto dgl_dense_mat = TorchTensorToDGLArray(dense_mat);
-  auto dgl_ret = TorchTensorToDGLArray(ret);
+  auto dgl_ret = WritableOutput(ret);
   if (!transpose_sparse) {
     // The format for calculation will be chosen in the following order: CSR,
     // COO. CSR is created if the sparse matrix only has CSC format.
@@ -91,7 +98,7 @@ torch::Tensor SDDMMNoAutoGrad(
   const std::string op = "dot";
   auto dgl_mat1 = TorchTensorToDGLArray(mat1);
   auto dgl_mat2_tr = TorchTensorToDGLArray(mat2_tr);
-  auto dgl_ret = TorchTensorToDGLArray(ret);
+  auto dgl_ret = WritableOutput(ret);
   // The format for calculation will be chosen in the following order: CSR,
   // COO. CSR is created if the sparse matrix only has CSC format.
   if (sparse_mat->HasCSR() || !sparse_mat->HasCOO()) {
@@ -120,7 +127,7 @@ torch::Tensor BroadcastOpNoAutoGrad(
 
   auto dgl_sparse_val = TorchTensorToDGLArray(sparse_val);
   auto dgl_dense_mat = TorchTensorToDGLArray(dense_mat);
-  auto dgl_ret = TorchTensorToDGLArray(ret);
+  auto dgl_ret = WritableOutput(ret);
   // Setting dgl_rhs_target to 0 or 2 means using row or column coordinators
   // to access dgl_dense_mat for each edge, respectively.
   auto dgl_rhs_target = dim == 0 ? 2 : 0;

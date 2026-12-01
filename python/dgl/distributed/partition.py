@@ -99,7 +99,7 @@ def process_partitions(g, formats=None, sort_etypes=False):
         if k in g.edata:
             g.edata[k] = F.astype(g.edata[k], dtype)
 
-    if (sort_etypes) and (formats is not None):
+    if sort_etypes and formats is not None and g.num_edges():
         if "csr" in formats:
             g = sort_csr_by_tag(g, tag=g.edata[ETYPE], tag_type="edge")
         if "csc" in formats:
@@ -671,15 +671,22 @@ def _set_trainer_ids(g, sim_g, node_parts):
     node_parts : tensor
         The node partition ID for each node in `sim_g`.
     """
+    edges = g.formats("coo") if F.device_type(g.device) == "npu" else g
+    if node_parts is None and F.device_type(g.device) == "npu":
+        node_parts = F.zeros((0,), F.int64, g.device)
     if g.is_homogeneous:
         g.ndata["trainer_id"] = node_parts
         # An edge is assigned to a partition based on its destination node.
-        g.edata["trainer_id"] = F.gather_row(node_parts, g.edges()[1])
+        g.edata["trainer_id"] = F.gather_row(
+            node_parts, edges.edges(order="eid")[1]
+        )
     else:
         for ntype_id, ntype in enumerate(g.ntypes):
             type_idx = sim_g.ndata[NTYPE] == ntype_id
             orig_nid = F.boolean_mask(sim_g.ndata[NID], type_idx)
-            trainer_id = F.zeros((len(orig_nid),), F.dtype(node_parts), F.cpu())
+            trainer_id = F.zeros(
+                (len(orig_nid),), F.dtype(node_parts), F.context(node_parts)
+            )
             F.scatter_row_inplace(
                 trainer_id, orig_nid, F.boolean_mask(node_parts, type_idx)
             )
@@ -688,14 +695,15 @@ def _set_trainer_ids(g, sim_g, node_parts):
             # An edge is assigned to a partition based on its destination node.
             _, _, dst_type = c_etype
             trainer_id = F.gather_row(
-                g.nodes[dst_type].data["trainer_id"], g.edges(etype=c_etype)[1]
+                g.nodes[dst_type].data["trainer_id"],
+                edges.edges(etype=c_etype, order="eid")[1],
             )
             g.edges[c_etype].data["trainer_id"] = trainer_id
 
 
 def _partition_to_graphbolt(
-    parts,
     part_i,
+    graph,
     part_config,
     part_metadata,
     *,
@@ -707,7 +715,6 @@ def _partition_to_graphbolt(
     gpb, _, ntypes, etypes = load_partition_book(
         part_config=part_config, part_id=part_i, part_metadata=part_metadata
     )
-    graph = parts[part_i]
     csc_graph = _convert_dgl_partition_to_gb(
         ntypes=ntypes,
         etypes=etypes,
@@ -719,10 +726,9 @@ def _partition_to_graphbolt(
         store_inner_node=store_inner_node,
         graph_formats=graph_formats,
     )
-    rel_path_result = _save_graph_gb(
+    return _save_graph_gb(
         part_config=part_config, part_id=part_i, csc_graph=csc_graph
     )
-    part_metadata[f"part-{part_i}"]["part_graph_graphbolt"] = rel_path_result
 
 
 def _update_node_edge_map(node_map_val, edge_map_val, g, num_parts):
@@ -1030,12 +1036,16 @@ def partition_graph(
     ...     g, node_feats, edge_feats, gpb, graph_name, ntypes_list, etypes_list,
     ... ) = dgl.distributed.load_partition('output/test.json', 0)
     """
-    # 'coo' is required for partition
-    assert "coo" in np.concatenate(
+    on_ascend = F.device_type(g.device) == "npu"
+    partition_ctx = g.device if on_ascend else F.cpu()
+    # Homogenization enumerates edges in original EID order.
+    assert on_ascend or "coo" in np.concatenate(
         list(g.formats().values())
     ), "'coo' format should be allowed for partitioning graph."
 
     def get_homogeneous(g, balance_ntypes):
+        if on_ascend:
+            g = g.formats("coo")
         if g.is_homogeneous:
             sim_g = to_homogeneous(g)
             if isinstance(balance_ntypes, dict):
@@ -1047,33 +1057,36 @@ def partition_graph(
             # Here we assign node types for load balancing.
             # The new node types includes the ones provided by users.
             num_ntypes = 0
+            type_labels = []
             for key in g.ntypes:
                 if key in balance_ntypes:
-                    g.nodes[key].data["bal_ntype"] = (
-                        F.astype(balance_ntypes[key], F.int32) + num_ntypes
-                    )
-                    uniq_ntypes = F.unique(balance_ntypes[key])
+                    labels = balance_ntypes[key]
+                    if on_ascend:
+                        labels = F.copy_to(F.tensor(labels), partition_ctx)
+                    if F.shape(labels) != (g.num_nodes(key),):
+                        raise DGLError(
+                            "balance_ntypes must have one label per node"
+                        )
+                    type_labels.append(F.astype(labels, F.int32) + num_ntypes)
+                    uniq_ntypes = F.unique(labels)
                     assert np.all(
                         F.asnumpy(uniq_ntypes) == np.arange(len(uniq_ntypes))
                     )
                     num_ntypes += len(uniq_ntypes)
                 else:
-                    g.nodes[key].data["bal_ntype"] = (
-                        F.ones((g.num_nodes(key),), F.int32, F.cpu())
-                        * num_ntypes
+                    type_labels.append(
+                        F.full_1d(
+                            g.num_nodes(key), num_ntypes, F.int32, partition_ctx
+                        )
                     )
                     num_ntypes += 1
-            sim_g = to_homogeneous(g, ndata=["bal_ntype"])
-            bal_ntypes = sim_g.ndata["bal_ntype"]
+            sim_g = to_homogeneous(g)
+            bal_ntypes = F.cat(type_labels, 0)
             print(
                 "The graph has {} node types and balance among {} types".format(
                     len(g.ntypes), len(F.unique(bal_ntypes))
                 )
             )
-            # We now no longer need them.
-            for key in g.ntypes:
-                del g.nodes[key].data["bal_ntype"]
-            del sim_g.ndata["bal_ntype"]
         else:
             sim_g = to_homogeneous(g)
             bal_ntypes = sim_g.ndata[NTYPE]
@@ -1101,6 +1114,7 @@ def partition_graph(
                 balance_ntypes=balance_ntypes,
                 balance_edges=balance_edges,
                 mode="k-way",
+                objtype=objtype,
             )
             _set_trainer_ids(g, sim_g, node_parts)
             print(
@@ -1109,35 +1123,35 @@ def partition_graph(
                 )
             )
 
-        node_parts = F.zeros((sim_g.num_nodes(),), F.int64, F.cpu())
         parts = {0: sim_g.clone()}
-        orig_nids = parts[0].ndata[NID] = F.arange(0, sim_g.num_nodes())
-        orig_eids = parts[0].edata[EID] = F.arange(0, sim_g.num_edges())
+        orig_nids = parts[0].ndata[NID] = F.arange(
+            0, sim_g.num_nodes(), ctx=partition_ctx
+        )
+        orig_eids = parts[0].edata[EID] = F.arange(
+            0, sim_g.num_edges(), ctx=partition_ctx
+        )
         # For one partition, we don't really shuffle nodes and edges. We just need to simulate
         # it and set node data and edge data of orig_id.
         parts[0].ndata["orig_id"] = orig_nids
         parts[0].edata["orig_id"] = orig_eids
-        if return_mapping:
-            if g.is_homogeneous:
-                orig_nids = F.arange(0, sim_g.num_nodes())
-                orig_eids = F.arange(0, sim_g.num_edges())
-            else:
-                orig_nids = {
-                    ntype: F.arange(0, g.num_nodes(ntype)) for ntype in g.ntypes
-                }
-                orig_eids = {
-                    etype: F.arange(0, g.num_edges(etype))
-                    for etype in g.canonical_etypes
-                }
+        if return_mapping and not g.is_homogeneous:
+            orig_nids = {
+                ntype: F.arange(0, g.num_nodes(ntype), ctx=partition_ctx)
+                for ntype in g.ntypes
+            }
+            orig_eids = {
+                etype: F.arange(0, g.num_edges(etype), ctx=partition_ctx)
+                for etype in g.canonical_etypes
+            }
         parts[0].ndata["inner_node"] = F.ones(
             (sim_g.num_nodes(),),
             RESERVED_FIELD_DTYPE["inner_node"],
-            F.cpu(),
+            partition_ctx,
         )
         parts[0].edata["inner_edge"] = F.ones(
             (sim_g.num_edges(),),
             RESERVED_FIELD_DTYPE["inner_edge"],
-            F.cpu(),
+            partition_ctx,
         )
     elif part_method in ("metis", "random"):
         start = time.time()
@@ -1165,7 +1179,8 @@ def partition_graph(
 
                 # And then coalesce the partitions of trainers on the same machine into one
                 # larger partition.
-                node_parts = F.floor_div(node_parts, num_trainers_per_machine)
+                if node_parts is not None:
+                    node_parts = F.floor_div(node_parts, num_trainers_per_machine)
             else:
                 node_parts = metis_partition_assignment(
                     sim_g,
@@ -1180,11 +1195,27 @@ def partition_graph(
                 )
             )
         else:
-            node_parts = random_choice(num_parts, sim_g.num_nodes())
+            if on_ascend:
+                node_parts = F.randint(
+                    (sim_g.num_nodes(),), F.int64, partition_ctx, 0, num_parts
+                )
+            else:
+                node_parts = random_choice(num_parts, sim_g.num_nodes())
         start = time.time()
-        parts, orig_nids, orig_eids = partition_graph_with_halo(
-            sim_g, node_parts, num_hops, reshuffle=True
-        )
+        if on_ascend:
+            from .. import _ascend_partition
+
+            if node_parts is None:
+                node_parts = F.zeros((0,), F.int64, partition_ctx)
+            parts, orig_nids, orig_eids = (
+                _ascend_partition.partition_graph_with_halo(
+                    sim_g, node_parts, num_hops, True, num_parts
+                )
+            )
+        else:
+            parts, orig_nids, orig_eids = partition_graph_with_halo(
+                sim_g, node_parts, num_hops, reshuffle=True
+            )
         print(
             "Splitting the graph into partitions takes {:.3f}s, peak mem: {:.3f} GB".format(
                 time.time() - start, get_peak_mem()
@@ -1201,24 +1232,26 @@ def partition_graph(
     # orig_id: the global node IDs in the homogeneous version of input graph.
     # NID: the global node IDs in the reshuffled homogeneous version of the input graph.
     if not g.is_homogeneous:
+
+        def same_ids(left, right):
+            return (
+                F.as_scalar(F.reduce_sum(F.astype(left != right, F.int64))) == 0
+            )
+
         for name in parts:
             orig_ids = parts[name].ndata["orig_id"]
             ntype = F.gather_row(sim_g.ndata[NTYPE], orig_ids)
             parts[name].ndata[NTYPE] = F.astype(
                 ntype, RESERVED_FIELD_DTYPE[NTYPE]
             )
-            assert np.all(
-                F.asnumpy(ntype) == F.asnumpy(parts[name].ndata[NTYPE])
-            )
+            assert same_ids(ntype, parts[name].ndata[NTYPE])
             # Get the original edge types and original edge IDs.
             orig_ids = parts[name].edata["orig_id"]
             etype = F.gather_row(sim_g.edata[ETYPE], orig_ids)
             parts[name].edata[ETYPE] = F.astype(
                 etype, RESERVED_FIELD_DTYPE[ETYPE]
             )
-            assert np.all(
-                F.asnumpy(etype) == F.asnumpy(parts[name].edata[ETYPE])
-            )
+            assert same_ids(etype, parts[name].edata[ETYPE])
 
             # Calculate the global node IDs to per-node IDs mapping.
             inner_ntype = F.boolean_mask(
@@ -1234,11 +1267,7 @@ def partition_graph(
                     continue
                 typed_nids = F.boolean_mask(inner_nids, inner_ntype_mask)
                 # inner node IDs are in a contiguous ID range.
-                expected_range = np.arange(
-                    int(F.as_scalar(typed_nids[0])),
-                    int(F.as_scalar(typed_nids[-1])) + 1,
-                )
-                assert np.all(F.asnumpy(typed_nids) == expected_range)
+                assert same_ids(typed_nids[1:], typed_nids[:-1] + 1)
             # Calculate the global edge IDs to per-edge IDs mapping.
             inner_etype = F.boolean_mask(
                 parts[name].edata[ETYPE], parts[name].edata["inner_edge"] == 1
@@ -1251,13 +1280,10 @@ def partition_graph(
                 if F.sum(F.astype(inner_etype_mask, F.int64), 0) == 0:
                     # Skip if there is no edge of this type in this partition.
                     continue
-                typed_eids = np.sort(
-                    F.asnumpy(F.boolean_mask(inner_eids, inner_etype_mask))
+                typed_eids, _ = F.sort_1d(
+                    F.boolean_mask(inner_eids, inner_etype_mask)
                 )
-                assert np.all(
-                    typed_eids
-                    == np.arange(int(typed_eids[0]), int(typed_eids[-1]) + 1)
-                )
+                assert same_ids(typed_eids[1:], typed_eids[:-1] + 1)
 
     os.makedirs(out_path, mode=0o775, exist_ok=True)
     tot_num_inner_edges = 0
@@ -1265,7 +1291,7 @@ def partition_graph(
 
     # With reshuffling, we can ensure that all nodes and edges are reshuffled
     # and are in contiguous ID space.
-    if num_parts > 1:
+    if num_parts > 1 or on_ascend:
         node_map_val = {}
         edge_map_val = {}
         for ntype in g.ntypes:
@@ -1303,13 +1329,10 @@ def partition_graph(
                 if F.sum(F.astype(inner_edge_mask, F.int64), 0) == 0:
                     edge_map_val[etype].append([-1, -1])
                     continue
-                inner_eids = np.sort(
-                    F.asnumpy(
-                        F.boolean_mask(parts[i].edata[EID], inner_edge_mask)
-                    )
-                )
+                inner_eids = F.boolean_mask(parts[i].edata[EID], inner_edge_mask)
                 edge_map_val[etype].append(
-                    [int(inner_eids[0]), int(inner_eids[-1]) + 1]
+                    [int(F.as_scalar(F.reduce_min(inner_eids))),
+                     int(F.as_scalar(F.reduce_max(inner_eids))) + 1]
                 )
             val = np.cumsum(val).tolist()
             assert val[-1] == g.num_edges(etype)
@@ -1496,27 +1519,37 @@ def partition_graph(
         }
         sort_etypes = len(g.etypes) > 1
         part = process_partitions(part, graph_formats, sort_etypes)
+        if on_ascend:
+            # METIS, HALO construction, relation sorting and feature gathers
+            # run on the NPU. The file formats use CPU graph storage.
+            parts[part_id] = part.to(F.cpu())
 
     # transmit to graphbolt and save graph
     if use_graphbolt:
         # save FusedCSCSamplingGraph
         kwargs["graph_formats"] = graph_formats
         n_jobs = kwargs.pop("n_jobs", 1)
-        mp_ctx = mp.get_context("spawn")
-        with concurrent.futures.ProcessPoolExecutor(  # pylint: disable=unexpected-keyword-arg
-            max_workers=min(num_parts, n_jobs),
-            mp_context=mp_ctx,
-        ) as executor:
-            for part_id in range(num_parts):
-                executor.submit(
-                    _partition_to_graphbolt(
-                        part_i=part_id,
-                        part_config=part_config,
-                        part_metadata=part_metadata,
-                        parts=parts,
-                        **kwargs,
+        convert = partial(
+            _partition_to_graphbolt,
+            part_config=part_config,
+            part_metadata=part_metadata,
+            **kwargs,
+        )
+        part_ids = range(num_parts)
+        if n_jobs == 1 or num_parts == 1:
+            paths = [convert(pid, parts[pid]) for pid in part_ids]
+        else:
+            mp_ctx = mp.get_context("spawn")
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=min(num_parts, n_jobs), mp_context=mp_ctx
+            ) as executor:
+                paths = list(
+                    executor.map(
+                        convert, part_ids, (parts[pid] for pid in part_ids)
                     )
                 )
+        for pid, path in enumerate(paths):
+            part_metadata[f"part-{pid}"]["part_graph_graphbolt"] = path
         part_metadata["node_map_dtype"] = "int64"
         part_metadata["edge_map_dtype"] = "int64"
     else:
@@ -1535,9 +1568,16 @@ def partition_graph(
 
     _dump_part_config(part_config, part_metadata)
 
-    num_cuts = sim_g.num_edges() - tot_num_inner_edges
     if num_parts == 1:
         num_cuts = 0
+    elif on_ascend:
+        # Every edge has an owning destination, including edges that cross
+        # partitions. Count the latter using the original endpoint assignments.
+        src, dst = sim_g.edges(order="eid")
+        crossing = F.gather_row(node_parts, src) != F.gather_row(node_parts, dst)
+        num_cuts = F.as_scalar(F.reduce_sum(F.astype(crossing, F.int64)))
+    else:
+        num_cuts = sim_g.num_edges() - tot_num_inner_edges
     print(
         "There are {} edges in the graph and {} edge cuts for {} partitions.".format(
             g.num_edges(), num_cuts, num_parts

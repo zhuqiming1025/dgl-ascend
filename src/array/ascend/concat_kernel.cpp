@@ -31,6 +31,9 @@ __aicore__ inline void RunConcat(
 
   const AscendC::DataCopyPadExtParams<T> padIn{false, 0, 0, static_cast<T>(0)};
 
+  const int ready_event = pipe.AllocEventID<AscendC::HardEvent::MTE2_MTE3>();
+  const int free_event = pipe.AllocEventID<AscendC::HardEvent::MTE3_MTE2>();
+
   uint32_t lo = 0;
   uint32_t hi = inputCount;
   while (lo < hi) {
@@ -75,13 +78,20 @@ __aicore__ inline void RunConcat(
       bufQue.EnQue(buf);
 
       AscendC::LocalTensor<T> ready = bufQue.DeQue<T>();
+      // The queue uses VECIN events. This copy bypasses vector compute and
+      // must explicitly order both DMA engines before the UB can be reused.
+      AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(ready_event);
+      AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(ready_event);
       AscendC::DataCopyPad(dstGm[dstOff], ready, params);
-      AscendC::PipeBarrier<PIPE_MTE3>();
+      AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(free_event);
+      AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(free_event);
       bufQue.FreeTensor(ready);
 
       ++chunk;
     }
   }
+  pipe.ReleaseEventID<AscendC::HardEvent::MTE2_MTE3>(ready_event);
+  pipe.ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(free_event);
 }
 
 template <typename T>

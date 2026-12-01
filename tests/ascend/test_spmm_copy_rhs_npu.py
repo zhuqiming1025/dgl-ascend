@@ -304,14 +304,9 @@ class TestCopyRhsCooToCsr:
         # Get CSC (InCSR) matrix - internally calls COOToCSR(COOTranspose(coo))
         # The data array should NOT be identity [0,1,2,3]
         # It should be a permutation like [3, 0, 1, 2]
-        csc = g._graph.GetCSCMatrix(0) if hasattr(g._graph, 'GetCSCMatrix') else None
-        if csc is None:
-            pytest.skip("GetCSCMatrix not accessible from Python")
-
-        import dgl.base
-        assert not dgl.base.isNullArray(csc.data), "CSC data should not be null"
-
-        data_cpu = csc.data.cpu()
+        _, _, eids = g.adj_tensors("csc")
+        data_cpu = eids.cpu()
+        assert data_cpu.numel() == g.num_edges()
         # Data should NOT be identity [0, 1, 2, 3]
         is_identity = torch.equal(data_cpu, torch.arange(len(data_cpu)))
         assert not is_identity, \
@@ -323,11 +318,8 @@ class TestCopyRhsCooToCsr:
         # CSC (by dst): dst=0 gets edge 3, dst=1 gets edge 0, dst=2 gets edges 1,2
         # So sorted order = [3, 0, 1, 2], data = [3, 0, 1, 2]
         g = make_asymmetric_graph()
-        csc = g._graph.GetCSCMatrix(0) if hasattr(g._graph, 'GetCSCMatrix') else None
-        if csc is None:
-            pytest.skip("GetCSCMatrix not accessible from Python")
-
-        data_cpu = csc.data.cpu()
+        _, _, eids = g.adj_tensors("csc")
+        data_cpu = eids.cpu()
         # Check that data maps correctly
         efeat = torch.tensor([10.0, 20.0, 30.0, 40.0])  # edge 0=10, 1=20, 2=30, 3=40
         gathered = efeat[data_cpu.long()]
@@ -335,3 +327,40 @@ class TestCopyRhsCooToCsr:
         expected = torch.tensor([40.0, 10.0, 20.0, 30.0])
         assert torch.equal(gathered, expected), \
             f"Gathered efeat should be {expected.tolist()}, got {gathered.tolist()}"
+
+
+@pytest.mark.parametrize("idtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("edge_features", [False, True])
+def test_sum_balanced_rows_with_batched_features(idtype, dtype, edge_features):
+    # A hub, long empty-row runs, and unsorted EIDs exercise the partition
+    # boundaries and both ways of finding the input feature row.
+    num_nodes, n_edges = 2000, 4103
+    gen = torch.Generator().manual_seed(203)
+    src = torch.randint(num_nodes, (n_edges,), dtype=idtype, generator=gen)
+    dst = torch.full((n_edges,), 611, dtype=idtype)
+    dst[::19] = 1988
+    dst[::67] = 0
+    graph = dgl.graph((src, dst), num_nodes=num_nodes).formats("csc").to("npu")
+    rows = n_edges if edge_features else num_nodes
+    feats = torch.randint(-3, 7, (rows + 1, 3, 5), generator=gen).to(dtype)[1:]
+    inp = feats.to("npu")
+    op = dgl.ops.copy_e_sum if edge_features else dgl.ops.copy_u_sum
+    output = op(graph, inp)
+    ref = torch.zeros(num_nodes, 3, 5)
+    ref.index_add_(0, dst.long(), (feats if edge_features else feats[src.long()]).float())
+    torch.testing.assert_close(output.cpu(), ref.to(dtype))
+
+
+@pytest.mark.parametrize("shape", [(3, 513), (1031,)])
+def test_copy_sum_wide_offset_feature_rows(shape):
+    # Exercise both the vector kernel's per-batch tiles and the general kernel
+    # chosen when a single feature vector exceeds the fast-path width.
+    parents = torch.tensor([2, 0, 1, 2, 0])
+    destinations = torch.tensor([3, 3, 0, 1, 3])
+    g = dgl.graph((parents, destinations), num_nodes=5).to("npu")
+    rng = torch.Generator().manual_seed(38)
+    data = torch.randn(6, *shape, generator=rng)
+    result = dgl.ops.copy_u_sum(g, data.npu()[1:])
+    ref = torch.zeros(5, *shape).index_add_(0, destinations, data[1:][parents])
+    torch.testing.assert_close(result.cpu(), ref)

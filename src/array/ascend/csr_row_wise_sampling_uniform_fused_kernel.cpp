@@ -4,67 +4,17 @@
  * @brief Multi-core AIV kernel for uniform CSR row-wise fused sampling
  *        (sampling + seed-node mapping) on Ascend NPU.
  *
- * Design (2026-08-22, twin of csr_row_wise_sampling_uniform_kernel.cpp per
- * ADR-0011 — cloned v2 skeleton, fused from birth with batch writes):
- * - Vector cores (KERNEL_TYPE_AIV_ONLY), count queried at runtime; the
- *   host computes nnz-balanced row_split / out_starts GM tables (spmm
- *   precedent). Blocks write disjoint output ranges with no cross-block
- *   reduction.
- * - Fused extras vs the plain uniform kernel:
- *   * out_ptr carries the block-local CSR indptr (same as plain).
- *   * out_rows carries the ROW POSITION i (index into rows), not the raw
- *     rid — the CPU reference (CSRRowWisePickFused) semantics.
- *   * seed_pairs carries interleaved (rid, row_position) pairs, one per
- *     valid row, when map_seed_nodes=1. The host scatters them into
- *     seed_mapping (ADR-0014: AscendC has no GM scatter primitive, so the
- *     kernel only produces a compact contiguous array — every kernel
- *     output is a contiguous batch write, honoring the SetValue ban of
- *     ADR-0013).
- * - Batch writes everywhere (ADR-0013): GlobalTensor::SetValue/GetValue
- *   are banned in production kernels. All outputs are staged in UB
- *   (LocalTensor scalar ops are fine) and flushed with DataCopyPad.
- *   - Per row, the CSR window [off, off+deg) of indices (and data) is
- *     bulk-copied GM -> UB via VECIN queues; sampled picks are staged in
- *     VECCALC buffers and copied out through the VECOUT queue one
- *     complete Alloc/EnQue/DeQue/Free cycle at a time.
- *   - out_ptr (a running prefix sum) and the seed pairs accumulate in UB
- *     across the block's row loop and flush in meta-sized chunks.
- *   - The rows array and indptr segments are prefetched into UB in
- *     meta-sized blocks and read from LocalTensor.
- *   - Huge-degree rows (deg > window) are processed in window-sized
- *     segments. No-replace sampling uses a prefix-window reservoir: every
- *     element k (0-based over the whole row) is offered to the reservoir
- *     with algorithm-R odds n/(k+1) against the RUNNING state, so the
- *     outcome is exactly algorithm R over the full row regardless of the
- *     window segmentation. Emission then revisits windows in order, so
- *     edge order within a huge row follows window order rather than
- *     reservoir slot order (set-equal to CPU; degenerate compare uses
- *     sorted edge sets).
- * - Out-of-range row ids are dropped as empty rows (defense in depth,
- *   matching the CPU path where COOSliceRows discards invalid seeds).
+ * Each block owns a range of seed rows and emits row positions, sampled
+ * columns, edge IDs and optional (seed ID, position) pairs. Resident rows
+ * use vector gathers. Oversized rows emit selected edges in window order
+ * when their reservoir fits in UB and stream bounded chunks otherwise.
  */
 
+#include "sampling_window.h"
 #include "csr_row_wise_sampling_uniform_fused_tiling.h"
 #include "kernel_operator.h"
 
 using namespace AscendC;
-
-namespace {
-
-__aicore__ inline uint32_t Xorshift32Fused(uint32_t& x) {
-  x ^= x << 13;
-  x ^= x >> 17;
-  x ^= x << 5;
-  return x;
-}
-
-__aicore__ inline uint32_t RandBelowFused(uint32_t& state, uint32_t n) {
-  if (n == 0) return 0;
-  uint32_t r = Xorshift32Fused(state);
-  return static_cast<uint32_t>((static_cast<uint64_t>(r) * n) >> 32);
-}
-
-}  // namespace
 
 template <typename IdT>
 class KernelCsrRowWiseSamplingUniformFused {
@@ -116,20 +66,20 @@ class KernelCsrRowWiseSamplingUniformFused {
     row_end_ = row_split_p[block_idx + 1];
     out_start_ = out_starts_p[block_idx];
 
-    // UB budget split: see the shared window equation in the tiling
-    // header (single source of truth for kernel and host).
+    // Keep the established segmentation (it also determines pick emission order).
     window_elems_ = (ub_available - kMetaUbReserveFused) /
                     kWindowInstancesFused / sizeof(IdT);
     meta_rows_ = kMetaRowsFused;
 
+    if (window_elems_ > 4096) window_elems_ = 4096;
     pipe->InitBuffer(win_idx_q_, kQueueDepthFused, window_elems_ * sizeof(IdT));
     pipe->InitBuffer(
         win_data_q_, kQueueDepthFused, window_elems_ * sizeof(IdT));
     pipe->InitBuffer(pick_buf_, window_elems_ * sizeof(uint32_t));
+    pipe->InitBuffer(mask_buf_, 32);
     pipe->InitBuffer(out_r_buf_, window_elems_ * sizeof(IdT));
     pipe->InitBuffer(out_c_buf_, window_elems_ * sizeof(IdT));
     pipe->InitBuffer(out_e_buf_, window_elems_ * sizeof(IdT));
-    pipe->InitBuffer(out_q_, kQueueDepthFused, window_elems_ * sizeof(IdT));
     pipe->InitBuffer(out_ptr_buf_, (meta_rows_ + 1) * sizeof(IdT));
     pipe->InitBuffer(seed_pairs_buf_, 2 * meta_rows_ * sizeof(IdT));
   }
@@ -198,47 +148,6 @@ class KernelCsrRowWiseSamplingUniformFused {
   }
 
  private:
-  // Processes one row: stages its out_ptr prefix entry and seed pair,
-  // samples its edges, returns the updated output offset.
-  __aicore__ inline uint32_t ProcessRow(
-      uint32_t i, uint32_t offset, LocalTensor<IdT>& out_ptr_local,
-      uint32_t* out_ptr_staged, LocalTensor<IdT>& pairs_local,
-      uint32_t* pairs_staged) {
-    out_ptr_local.SetValue(
-        *out_ptr_staged, static_cast<IdT>(out_start_ + offset));
-    ++*out_ptr_staged;
-
-    const IdT rid = ReadRows(i);
-    const bool rid_valid = rid >= 0 && rid < static_cast<IdT>(num_total_rows_);
-    IdT off = 0;
-    uint32_t deg = 0;
-    if (rid_valid) ReadIndptr(rid, &off, &deg);
-    if (map_seed_nodes_) {
-      // One pair per row (invalid rids become sentinel pairs the host
-      // skips): pairs are a strict function of the row index, so each
-      // block writes its own contiguous slice [row_begin_, row_end_)
-      // with no cross-block offset bookkeeping.
-      pairs_local.SetValue(2 * *pairs_staged, rid);
-      pairs_local.SetValue(2 * *pairs_staged + 1, static_cast<IdT>(i));
-      ++*pairs_staged;
-    }
-
-    uint32_t num_picks = 0;
-    if (rid_valid && deg > 0) {
-      num_picks = select_all_ ? deg
-                  : replace_  ? num_samples_
-                              : (deg < num_samples_ ? deg : num_samples_);
-    }
-    if (num_picks > 0) {
-      uint32_t state =
-          seed_ ^ (i * kGoldenRatioHashFused + kGoldenRatioOffsetFused);
-      if (state == 0) state = kRngFallbackSeedFused;
-      offset +=
-          SampleRow(out_start_ + offset, i, rid, off, deg, num_picks, state);
-    }
-    return offset;
-  }
-
   // Reads rows[i] through the typed __gm__ pointer captured in Init
   // (the rowSplit table pattern from the plain uniform kernel): the
   // launch was preceded by a host-side stream sync, so direct scalar
@@ -264,6 +173,37 @@ class KernelCsrRowWiseSamplingUniformFused {
       return SampleRowThroughUb(
           out_pos, row_pos, rid, off, deg, num_picks, state);
     }
+    if (num_picks > window_elems_ && (replace_ || num_picks < deg)) {
+      // Keep only one output tile in UB. Without replacement, accept the
+      // current edge with probability picks_remaining / edges_remaining.
+      auto rows = out_r_buf_.Get<IdT>();
+      auto cols = out_c_buf_.Get<IdT>();
+      auto eids = out_e_buf_.Get<IdT>();
+      uint32_t visited = 0, produced = 0;
+      while (produced < num_picks) {
+        const uint32_t count = num_picks - produced < window_elems_
+                                   ? num_picks - produced : window_elems_;
+        for (uint32_t j = 0; j < count; ++j) {
+          uint32_t index;
+          if (replace_) {
+            index = dgl_ascend::SampleBelow(state, deg);
+          } else {
+            const uint32_t needed = num_picks - produced - j;
+            while (dgl_ascend::SampleBelow(state, deg - visited) >= needed) ++visited;
+            index = visited++;
+          }
+          const IdT position = off + index;
+          cols.SetValue(j, indices_gm_.GetValue(position));
+          eids.SetValue(j, has_data_ ? data_gm_.GetValue(position) : position);
+        }
+        dgl_ascend::Fill(rows, static_cast<IdT>(row_pos), count);
+        dgl_ascend::StoreWindow(out_rows_gm_[out_pos + produced], rows, count);
+        dgl_ascend::StoreWindow(out_cols_gm_[out_pos + produced], cols, count);
+        dgl_ascend::StoreWindow(out_idxs_gm_[out_pos + produced], eids, count);
+        produced += count;
+      }
+      return produced;
+    }
     return SampleRowSegmented(
         out_pos, row_pos, rid, off, deg, num_picks, state);
   }
@@ -280,50 +220,23 @@ class KernelCsrRowWiseSamplingUniformFused {
     win_idx_q_.EnQue(win_idx);
     win_idx = win_idx_q_.DeQue<IdT>();
 
-    LocalTensor<IdT> win_data;
+    auto win_data = win_data_q_.AllocTensor<IdT>();
     if (has_data_) {
-      win_data = win_data_q_.AllocTensor<IdT>();
       DataCopyPad(win_data, data_gm_[off], cp, pad);
-      win_data_q_.EnQue(win_data);
-      win_data = win_data_q_.DeQue<IdT>();
-    }
-
-    // Pick local indices into scratch (LocalTensor scalar ops only).
-    LocalTensor<uint32_t> picks = pick_buf_.Get<uint32_t>();
-    if (select_all_ || (!replace_ && num_picks == deg)) {
-      for (uint32_t j = 0; j < num_picks; ++j) picks.SetValue(j, j);
-    } else if (replace_) {
-      for (uint32_t j = 0; j < num_picks; ++j) {
-        picks.SetValue(j, RandBelowFused(state, deg));
-      }
     } else {
-      // Algorithm R reservoir over local indices.
-      for (uint32_t j = 0; j < num_picks; ++j) picks.SetValue(j, j);
-      for (uint32_t i2 = num_picks; i2 < deg; ++i2) {
-        uint32_t j = RandBelowFused(state, i2 + 1);
-        if (j < num_picks) picks.SetValue(j, i2);
-      }
+      dgl_ascend::Range(win_data, off, deg);
+      PipeBarrier<PIPE_ALL>();
     }
+    win_data_q_.EnQue(win_data);
+    win_data = win_data_q_.DeQue<IdT>();
 
-    // Materialize the three output arrays into VECCALC staging buffers.
-    LocalTensor<IdT> out_r = out_r_buf_.Get<IdT>();
-    LocalTensor<IdT> out_c = out_c_buf_.Get<IdT>();
-    LocalTensor<IdT> out_e = out_e_buf_.Get<IdT>();
-    for (uint32_t j = 0; j < num_picks; ++j) {
-      uint32_t local = picks.GetValue(j);
-      out_r.SetValue(j, static_cast<IdT>(row_pos));  // row POSITION (fused)
-      out_c.SetValue(j, win_idx.GetValue(local));
-      out_e.SetValue(
-          j,
-          has_data_ ? win_data.GetValue(local) : static_cast<IdT>(off + local));
-    }
-
-    CopyOutStaged(out_r, out_rows_gm_[out_pos], num_picks);
-    CopyOutStaged(out_c, out_cols_gm_[out_pos], num_picks);
-    CopyOutStaged(out_e, out_idxs_gm_[out_pos], num_picks);
-
+    dgl_ascend::SampleRowWindow<IdT> window{
+        win_idx, win_data, out_r_buf_.Get<IdT>(), out_c_buf_.Get<IdT>(), out_e_buf_.Get<IdT>(),
+        pick_buf_.Get<uint32_t>(), out_rows_gm_, out_cols_gm_, out_idxs_gm_};
+    window.Write(out_pos, static_cast<IdT>(row_pos), deg, num_picks, select_all_ || (!replace_ && num_picks == deg),
+                 replace_, window_elems_, state);
     win_idx_q_.FreeTensor(win_idx);
-    if (has_data_) win_data_q_.FreeTensor(win_data);
+    win_data_q_.FreeTensor(win_data);
     return num_picks;
   }
 
@@ -347,7 +260,7 @@ class KernelCsrRowWiseSamplingUniformFused {
         const uint32_t chunk =
             (deg - emitted) < window_elems_ ? (deg - emitted) : window_elems_;
         emitted += EmitWindow(
-            out_pos, row_pos, off, emitted, chunk, nullptr, 0, false);
+            out_pos, row_pos, off, emitted, chunk, nullptr, 0);
         out_pos += chunk;
       }
       return deg;
@@ -360,7 +273,7 @@ class KernelCsrRowWiseSamplingUniformFused {
     // row so the previous row's tail cannot leak in.
     if (replace_) {
       for (uint32_t j = 0; j < num_picks; ++j) {
-        picks.SetValue(j, RandBelowFused(state, deg));
+        picks.SetValue(j, dgl_ascend::SampleBelow(state, deg));
       }
       // Sort-free partitioned emission: one pass per window over the
       // picks array (each pick lands in exactly one window).
@@ -370,14 +283,15 @@ class KernelCsrRowWiseSamplingUniformFused {
         const uint32_t chunk =
             (deg - base) < window_elems_ ? (deg - base) : window_elems_;
         const uint32_t got = EmitWindow(
-            out_pos, row_pos, off, base, chunk, &picks, num_picks, true);
+            out_pos, row_pos, off, base, chunk, &picks, num_picks);
         emitted += got;
         out_pos += got;
       }
       return num_picks;
     }
     // No replacement: prefix-window reservoir.
-    for (uint32_t j = 0; j < num_picks; ++j) picks.SetValue(j, j);
+    dgl_ascend::Range(picks, uint32_t{0}, num_picks);
+    PipeBarrier<PIPE_ALL>();
     uint32_t consumed = num_picks;
     for (uint32_t base = 0; base < deg; base += window_elems_) {
       const uint32_t chunk =
@@ -385,7 +299,7 @@ class KernelCsrRowWiseSamplingUniformFused {
       if (consumed < base + chunk) {
         // Elements [consumed, base+chunk) have not been offered yet.
         for (uint32_t k = consumed; k < base + chunk; ++k) {
-          const uint32_t j = RandBelowFused(state, k + 1);
+          const uint32_t j = dgl_ascend::SampleBelow(state, k + 1);
           if (j < num_picks) picks.SetValue(j, k);
         }
         consumed = base + chunk;
@@ -398,79 +312,78 @@ class KernelCsrRowWiseSamplingUniformFused {
       const uint32_t chunk =
           (deg - base) < window_elems_ ? (deg - base) : window_elems_;
       const uint32_t got = EmitWindow(
-          out_pos, row_pos, off, base, chunk, &picks, num_picks, false);
+          out_pos, row_pos, off, base, chunk, &picks, num_picks);
       emitted += got;
       out_pos += got;
     }
     return num_picks;
   }
 
-  // Loads window [base, base+chunk) of the row into UB and emits edges:
-  //  - picks == nullptr: emit every element of the window (select-all /
-  //    full-degree path); returns chunk.
-  //  - picks != nullptr && replace_mode: picks[p..num_picks) hold absolute
-  //    local indices; emit those inside this window (a pick lands in
-  //    exactly one window; duplicates fine). Returns the emitted count.
-  //  - picks != nullptr && !replace_mode: same emission rule over the
-  //    reservoir winners (all num_picks indices are distinct).
-  // For pick emission the window keeps a cursor so consecutive windows
-  // resume the scan where the previous left off (linear overall).
+  // Scan all reservoir slots for each window. GatherMask preserves slot
+  // order inside a window, including duplicate draws with replacement.
   __aicore__ inline uint32_t EmitWindow(
       uint32_t out_pos, uint32_t row_pos, IdT off, uint32_t base,
-      uint32_t chunk, LocalTensor<uint32_t>* picks, uint32_t num_picks,
-      bool replace_mode) {
-    LocalTensor<IdT> win_idx = win_idx_q_.AllocTensor<IdT>();
-    LocalTensor<IdT> win_data;
-    const uint32_t copy_bytes = chunk * sizeof(IdT);
-    DataCopyExtParams cp{1, copy_bytes, 0, 0, 0};
+      uint32_t chunk, LocalTensor<uint32_t>* picks, uint32_t num_picks) {
+    auto indices = win_idx_q_.AllocTensor<IdT>();
+    auto ids = win_data_q_.AllocTensor<IdT>();
+    DataCopyExtParams cp{1, static_cast<uint32_t>(chunk * sizeof(IdT)), 0, 0, 0};
     DataCopyPadExtParams<IdT> pad{false, 0, 0, 0};
-    DataCopyPad(win_idx, indices_gm_[off + base], cp, pad);
-    win_idx_q_.EnQue(win_idx);
-    win_idx = win_idx_q_.DeQue<IdT>();
+    DataCopyPad(indices, indices_gm_[off + base], cp, pad);
+    win_idx_q_.EnQue(indices);
     if (has_data_) {
-      win_data = win_data_q_.AllocTensor<IdT>();
-      DataCopyPad(win_data, data_gm_[off + base], cp, pad);
-      win_data_q_.EnQue(win_data);
-      win_data = win_data_q_.DeQue<IdT>();
+      DataCopyPad(ids, data_gm_[off + base], cp, pad);
+    } else {
+      dgl_ascend::Range(ids, static_cast<IdT>(off + base), chunk);
+      PipeBarrier<PIPE_ALL>();
     }
-    LocalTensor<IdT> out_r = out_r_buf_.Get<IdT>();
-    LocalTensor<IdT> out_c = out_c_buf_.Get<IdT>();
-    LocalTensor<IdT> out_e = out_e_buf_.Get<IdT>();
+    win_data_q_.EnQue(ids);
+    indices = win_idx_q_.DeQue<IdT>();
+    ids = win_data_q_.DeQue<IdT>();
+
+    auto rows = out_r_buf_.Get<IdT>();
+    auto cols = out_c_buf_.Get<IdT>();
+    auto edges = out_e_buf_.Get<IdT>();
     uint32_t emitted = 0;
-    if (picks == nullptr) {
-      for (uint32_t j = 0; j < chunk; ++j) {
-        out_r.SetValue(j, static_cast<IdT>(row_pos));
-        out_c.SetValue(j, win_idx.GetValue(j));
-        out_e.SetValue(
-            j, has_data_ ? win_data.GetValue(j)
-                         : static_cast<IdT>(off + base + j));
-      }
+    if (!picks) {
+      dgl_ascend::Fill(rows, static_cast<IdT>(row_pos), chunk);
+      dgl_ascend::StoreWindow(out_rows_gm_[out_pos], rows, chunk);
+      dgl_ascend::StoreWindow(out_cols_gm_[out_pos], indices, chunk);
+      dgl_ascend::StoreWindow(out_idxs_gm_[out_pos], ids, chunk);
       emitted = chunk;
     } else {
-      // Full scan per window: picks slots are unordered (reservoir
-      // replacement puts later indices into early slots), so a cursor
-      // monotone in p is not monotone in window — cursor-based resumes
-      // DROP picks (verified counterexample in the review). The extra
-      // scan cost is bounded by picks*windows, same order as emission.
-      for (uint32_t p = 0; p < num_picks; ++p) {
-        const uint32_t idx = (*picks).GetValue(p);
-        if (idx >= base && idx < base + chunk) {
-          out_r.SetValue(emitted, static_cast<IdT>(row_pos));
-          out_c.SetValue(emitted, win_idx.GetValue(idx - base));
-          out_e.SetValue(
-              emitted, has_data_ ? win_data.GetValue(idx - base)
-                                 : static_cast<IdT>(off + idx));
-          ++emitted;
-        }
+      auto local = edges.template ReinterpretCast<int32_t>();
+      auto clamped = rows.template ReinterpretCast<int32_t>();
+      auto selected = cols.template ReinterpretCast<uint32_t>();
+      auto mask = mask_buf_.Get<uint8_t>();
+      PipeBarrier<PIPE_ALL>();
+      for (uint32_t p = 0; p < num_picks; p += 64) {
+        const uint32_t n = num_picks - p < 64 ? num_picks - p : 64;
+        // Only differences in [0, chunk) can belong to this window.
+        Adds(local, (*picks)[p].template ReinterpretCast<int32_t>(),
+             static_cast<int32_t>(uint32_t{0} - base), n);
+        PipeBarrier<PIPE_V>();
+        Maxs(clamped, local, int32_t{0}, n);
+        PipeBarrier<PIPE_V>();
+        Mins(clamped, clamped, static_cast<int32_t>(chunk - 1), n);
+        PipeBarrier<PIPE_V>();
+        Compare(mask, clamped, local, CMPMODE::EQ, 64);
+        PipeBarrier<PIPE_V>();
+        uint64_t kept = 0;
+        GatherMask(selected, local.template ReinterpretCast<uint32_t>(),
+                   mask.template ReinterpretCast<uint32_t>(), true, n,
+                   {1, 1, 8, 0}, kept);
+        if (!kept) continue;
+        // GatherWindow consumes selected positions before it writes cols.
+        dgl_ascend::GatherWindow(selected, indices, ids, rows, cols, edges, kept);
+        dgl_ascend::Fill(rows, static_cast<IdT>(row_pos), kept);
+        dgl_ascend::StoreWindow(out_rows_gm_[out_pos + emitted], rows, kept);
+        dgl_ascend::StoreWindow(out_cols_gm_[out_pos + emitted], cols, kept);
+        dgl_ascend::StoreWindow(out_idxs_gm_[out_pos + emitted], edges, kept);
+        emitted += kept;
       }
     }
-    if (emitted > 0) {
-      CopyOutStaged(out_r, out_rows_gm_[out_pos], emitted);
-      CopyOutStaged(out_c, out_cols_gm_[out_pos], emitted);
-      CopyOutStaged(out_e, out_idxs_gm_[out_pos], emitted);
-    }
-    win_idx_q_.FreeTensor(win_idx);
-    if (has_data_) win_data_q_.FreeTensor(win_data);
+    win_idx_q_.FreeTensor(indices);
+    win_data_q_.FreeTensor(ids);
     return emitted;
   }
 
@@ -502,22 +415,7 @@ class KernelCsrRowWiseSamplingUniformFused {
     pairs_flushed_ += count;
   }
 
-  // Copies `count` elements from a VECCALC staging tensor to GM through
-  // the VECOUT queue, one complete Alloc/EnQue/DeQue/Free cycle.
-  __aicore__ inline void CopyOutStaged(
-      LocalTensor<IdT>& staging, GlobalTensor<IdT> dst, uint32_t count) {
-    LocalTensor<IdT> out = out_q_.AllocTensor<IdT>();
-    for (uint32_t j = 0; j < count; ++j) {
-      out.SetValue(j, staging.GetValue(j));
-    }
-    DataCopyExtParams cp{
-        1, static_cast<uint32_t>(count * sizeof(IdT)), 0, 0, 0};
-    DataCopyPadExtParams<IdT> pad{false, 0, 0, 0};
-    out_q_.EnQue(out);
-    LocalTensor<IdT> ready = out_q_.DeQue<IdT>();
-    DataCopyPad(dst, ready, cp);
-    out_q_.FreeTensor(ready);
-  }
+
 
   const __gm__ IdT* indptr_p_ = nullptr;
   const __gm__ IdT* rows_p_ = nullptr;
@@ -525,8 +423,7 @@ class KernelCsrRowWiseSamplingUniformFused {
   GlobalTensor<IdT> out_ptr_gm_, out_rows_gm_, out_cols_gm_, out_idxs_gm_;
   GlobalTensor<IdT> seed_pairs_gm_;
   TQue<TPosition::VECIN, kQueueDepthFused> win_idx_q_, win_data_q_;
-  TQue<TPosition::VECOUT, kQueueDepthFused> out_q_;
-  TBuf<TPosition::VECCALC> pick_buf_;
+  TBuf<TPosition::VECCALC> pick_buf_, mask_buf_;
   TBuf<TPosition::VECCALC> out_r_buf_, out_c_buf_, out_e_buf_;
   TBuf<TPosition::VECCALC> out_ptr_buf_, seed_pairs_buf_;
   uint32_t num_rows_ = 0, num_samples_ = 0, replace_ = 0, has_data_ = 0;

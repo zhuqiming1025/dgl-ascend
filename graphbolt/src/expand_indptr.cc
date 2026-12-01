@@ -8,6 +8,7 @@
 #include <torch/autograd.h>
 
 #include "./macro.h"
+#include "./npu_ops.h"
 #include "./utils.h"
 
 namespace graphbolt {
@@ -17,6 +18,10 @@ torch::Tensor ExpandIndptr(
     torch::Tensor indptr, torch::ScalarType dtype,
     torch::optional<torch::Tensor> node_ids,
     torch::optional<int64_t> output_size) {
+  if (npu::OnNPU(indptr)) {
+    auto rows = npu::Expand(indptr, output_size);
+    return (node_ids ? node_ids->index_select(0, rows) : rows).to(dtype);
+  }
   if (utils::is_on_gpu(indptr) &&
       (!node_ids.has_value() || utils::is_on_gpu(node_ids.value()))) {
     GRAPHBOLT_DISPATCH_CUDA_ONLY_DEVICE(c10::DeviceType::CUDA, "ExpandIndptr", {
@@ -34,6 +39,11 @@ torch::Tensor IndptrEdgeIds(
     torch::Tensor indptr, torch::ScalarType dtype,
     torch::optional<torch::Tensor> offset,
     torch::optional<int64_t> output_size) {
+  if (npu::OnNPU(indptr)) {
+    auto rows = npu::Expand(indptr, output_size);
+    auto starts = offset ? *offset : torch::zeros_like(indptr.slice(0, 0, -1));
+    return npu::EdgeIds(indptr, rows, starts).to(dtype);
+  }
   if (utils::is_on_gpu(indptr) &&
       (!offset.has_value() || utils::is_on_gpu(offset.value()))) {
     GRAPHBOLT_DISPATCH_CUDA_ONLY_DEVICE(
@@ -41,6 +51,11 @@ torch::Tensor IndptrEdgeIds(
         { return IndptrEdgeIdsImpl(indptr, dtype, offset, output_size); });
   }
   TORCH_CHECK(false, "CPU implementation of IndptrEdgeIds is not available.");
+}
+
+TORCH_LIBRARY_IMPL(graphbolt, PrivateUse1, m) {
+  m.impl("expand_indptr", &ExpandIndptr);
+  m.impl("indptr_edge_ids", &IndptrEdgeIds);
 }
 
 TORCH_LIBRARY_IMPL(graphbolt, CPU, m) {

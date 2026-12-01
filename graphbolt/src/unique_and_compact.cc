@@ -10,6 +10,7 @@
 
 #include "./concurrent_id_hash_map.h"
 #include "./macro.h"
+#include "./npu_ops.h"
 #include "./utils.h"
 
 namespace graphbolt {
@@ -19,6 +20,8 @@ UniqueAndCompact(
     const torch::Tensor& src_ids, const torch::Tensor& dst_ids,
     const torch::Tensor unique_dst_ids, const int64_t rank,
     const int64_t world_size) {
+  if (npu::OnNPU(src_ids) || npu::OnNPU(dst_ids) || npu::OnNPU(unique_dst_ids))
+    return npu::Compact(src_ids, dst_ids, unique_dst_ids, rank, world_size);
   if (utils::is_on_gpu(src_ids) && utils::is_on_gpu(dst_ids) &&
       utils::is_on_gpu(unique_dst_ids)) {
     GRAPHBOLT_DISPATCH_CUDA_ONLY_DEVICE(
@@ -55,7 +58,7 @@ UniqueAndCompactBatched(
       src_ids.size() == dst_ids.size() &&
           dst_ids.size() == unique_dst_ids.size(),
       "The batch dimension of the parameters need to be identical.");
-  bool all_on_gpu = true;
+  bool all_on_gpu = !src_ids.empty();
   for (std::size_t i = 0; i < src_ids.size(); i++) {
     all_on_gpu = all_on_gpu && utils::is_on_gpu(src_ids[i]) &&
                  utils::is_on_gpu(dst_ids[i]) &&
@@ -87,12 +90,17 @@ UniqueAndCompactBatchedAsync(
     const std::vector<torch::Tensor>& dst_ids,
     const std::vector<torch::Tensor> unique_dst_ids, const int64_t rank,
     const int64_t world_size) {
+  if (!src_ids.empty() && npu::OnNPU(src_ids[0]))
+    return npu::Async(src_ids[0], [=] {
+      return UniqueAndCompactBatched(
+          src_ids, dst_ids, unique_dst_ids, rank, world_size);
+    });
   return async(
       [=] {
         return UniqueAndCompactBatched(
             src_ids, dst_ids, unique_dst_ids, rank, world_size);
       },
-      utils::is_on_gpu(src_ids.at(0)));
+      !src_ids.empty() && utils::is_on_gpu(src_ids[0]));
 }
 
 }  // namespace sampling

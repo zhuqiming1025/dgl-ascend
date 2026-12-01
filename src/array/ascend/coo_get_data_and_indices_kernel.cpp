@@ -1,4 +1,6 @@
 #include "kernel_operator.h"
+#include "coo_compact.h"
+#include "vector_id.h"
 
 #include <cstdint>
 
@@ -16,16 +18,15 @@ constexpr uint32_t BufferNum = 2;
 
 // Keep the layout identical to coo_getData_and_indices.cc.
 struct COOGetDataAndIndicesTiling {
-  uint32_t nnz;
-  uint32_t tileCount;
-  uint32_t queryCount;
+  uint64_t nnz;
+  uint64_t queryCount;
   uint32_t hasData;
 };
 
 template <typename IdType>
 class KernelCOOQueryMatch {
  public:
-  __aicore__ inline void Init(GM_ADDR cooRows, GM_ADDR cooCols, GM_ADDR queryRows, GM_ADDR queryCols, GM_ADDR cooData, GM_ADDR matchRows, GM_ADDR matchCounts, GM_ADDR matchCols, GM_ADDR matchData, GM_ADDR tiling_ptr, TPipe* pipe) {
+  __aicore__ inline void Init(GM_ADDR cooRows, GM_ADDR cooCols, GM_ADDR queryRows, GM_ADDR queryCols, GM_ADDR cooData, GM_ADDR matchRows, GM_ADDR matchCounts, GM_ADDR matchCols, GM_ADDR matchData, GM_ADDR tiling_ptr, TPipe* pipe, GM_ADDR exactOffsets = nullptr) {
     pipe_ = pipe;
     const __gm__ COOGetDataAndIndicesTiling* tiling = reinterpret_cast<const __gm__ COOGetDataAndIndicesTiling*>(tiling_ptr);
     nnz_ = tiling->nnz;
@@ -35,9 +36,12 @@ class KernelCOOQueryMatch {
     cooRowsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdType*>(cooRows), nnz_);
     cooColsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdType*>(cooCols), nnz_);
     cooData_ = reinterpret_cast<const __gm__ IdType*>(cooData);
+    dataGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdType*>(cooData));
+    exactOffsets_ = reinterpret_cast<const __gm__ uint64_t*>(exactOffsets);
     queryRows_ = reinterpret_cast<const __gm__ IdType*>(queryRows);
     queryCols_ = reinterpret_cast<const __gm__ IdType*>(queryCols);
-    const uint64_t matchElements = static_cast<uint64_t>(queryCount_) * DefaultMatchesPerQuery;
+    const uint64_t matchElements = exactOffsets_ ? exactOffsets_[GetBlockNum()] :
+        static_cast<uint64_t>(queryCount_) * DefaultMatchesPerQuery;
     matchRowsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdType*>(matchRows), matchElements);
     matchColsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdType*>(matchCols), matchElements);
     matchDataGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdType*>(matchData), matchElements);
@@ -46,6 +50,7 @@ class KernelCOOQueryMatch {
     pipe_->InitBuffer(rowsBuffer_, BufferNum * TileLength * sizeof(IdType));
     pipe_->InitBuffer(colsBuffer_, BufferNum * TileLength * sizeof(IdType));
     pipe_->InitBuffer(maskBuffer_, MaskBytes);
+    pipe_->InitBuffer(denseBuf_, 4 * TileLength * sizeof(IdType) + 32);
     pipe_->InitBuffer(rowMask_, MaskBytes);
     pipe_->InitBuffer(colMask_, MaskBytes);
     pipe_->InitBuffer(lowParts_, TileLength * sizeof(int32_t));
@@ -70,14 +75,15 @@ class KernelCOOQueryMatch {
     const uint64_t queryBegin = static_cast<uint64_t>(queryCount_) * blockIndex / blockCount;
     const uint64_t queryEnd = static_cast<uint64_t>(queryCount_) * (blockIndex + 1) / blockCount;
 
-    const uint64_t matchBase = queryBegin * DefaultMatchesPerQuery;
-    const uint64_t matchCapacity = (queryEnd - queryBegin) * DefaultMatchesPerQuery;
+    const uint64_t matchBase = exactOffsets_ ? exactOffsets_[blockIndex] : queryBegin * DefaultMatchesPerQuery;
+    const uint64_t matchCapacity = exactOffsets_ ? exactOffsets_[blockIndex + 1] - matchBase :
+        (queryEnd - queryBegin) * DefaultMatchesPerQuery;
     uint64_t matchCount = 0;  // 已经匹配的结果数量
     uint64_t flushCount = 0;  // 已经搬出的结果数量
     uint32_t outIndex = 0;  // 搬出块的写索引
     uint32_t matchSlot = 0; // 匹配所使用的 Slot
     uint32_t matchSlotsInFlight = 0;  // 匹配结果 Slot 是否正在搬出的位图
-    const uint32_t fullTileCount = nnz_ / TileLength;
+    const uint64_t fullTileCount = nnz_ / TileLength;
     const uint32_t tailCount = nnz_ % TileLength;
 
     for (uint64_t q = queryBegin; q < queryEnd; ++q) {
@@ -90,8 +96,8 @@ class KernelCOOQueryMatch {
         CopyIn(0, tailCount);
       }
 
-      for (uint32_t tileIndex = 0; tileIndex < fullTileCount; ++tileIndex) {
-        const uint32_t nextTile = tileIndex + 1;
+      for (uint64_t tileIndex = 0; tileIndex < fullTileCount; ++tileIndex) {
+        const uint64_t nextTile = tileIndex + 1;
         if (nextTile < fullTileCount) {
           CopyIn(nextTile, TileLength);
         } else if (nextTile == fullTileCount && tailCount != 0) {
@@ -142,8 +148,8 @@ class KernelCOOQueryMatch {
   }
 
  private:
-  __aicore__ inline void CopyIn(uint32_t tileIndex, uint32_t validCount) {
-    const uint32_t start = tileIndex * TileLength;
+  __aicore__ inline void CopyIn(uint64_t tileIndex, uint32_t validCount) {
+    const uint64_t start = tileIndex * TileLength;
     const DataCopyExtParams copyParams{1, validCount * static_cast<uint32_t>(sizeof(IdType)),0, 0, 0};
     const DataCopyPadExtParams<IdType> padParams{false, 0, 0, static_cast<IdType>(0)};
     const uint32_t slot = tileIndex % BufferNum;
@@ -158,7 +164,7 @@ class KernelCOOQueryMatch {
   __aicore__ inline void Compare(const LocalTensor<IdType>& rows, const LocalTensor<IdType>& cols, IdType queryRow, IdType queryCol, LocalTensor<uint8_t>& mask);
 
   template <bool IsTail>
-  __aicore__ inline void ComputeTile(uint32_t tileIndex, uint32_t validCount, IdType queryRow, IdType queryCol, uint64_t matchBase, uint64_t matchCapacity, uint64_t& matchCount, uint64_t& flushCount, uint32_t& outIndex, uint32_t& matchSlot, uint32_t& matchSlotsInFlight) {
+  __aicore__ inline void ComputeTile(uint64_t tileIndex, uint32_t validCount, IdType queryRow, IdType queryCol, uint64_t matchBase, uint64_t matchCapacity, uint64_t& matchCount, uint64_t& flushCount, uint32_t& outIndex, uint32_t& matchSlot, uint32_t& matchSlotsInFlight) {
     const uint32_t slot = tileIndex % BufferNum;
     const uint32_t inputOffset = slot * TileLength * sizeof(IdType);
     LocalTensor<IdType> rows = rowsBuffer_.GetWithOffset<IdType>(TileLength, inputOffset);
@@ -170,19 +176,37 @@ class KernelCOOQueryMatch {
     SetFlag<HardEvent::V_S>(vectorToScalarEvent_);
     WaitFlag<HardEvent::V_S>(vectorToScalarEvent_);
 
-    const uint32_t start = tileIndex * TileLength;
+    const uint64_t start = tileIndex * TileLength;
     // 清除尾块比较结果
     if constexpr (IsTail) {
       ClearTailMask(validCount, mask);
     }
 
     LocalTensor<uint64_t> maskWords = mask.ReinterpretCast<uint64_t>();
-    uint64_t anyBits = 0;
-    for (uint32_t word = 0; word < MaskWordCount; ++word) {
-      anyBits |= maskWords.GetValue(word);
-    }
+    uint32_t hits = 0;
+    for (uint32_t word = 0; word < MaskWordCount; ++word)
+      hits += GetBitCount<1>(maskWords.GetValue(word));
 
-    if (anyBits != 0) {
+    if (hits && matchCount >= matchCapacity) {
+      // The exact count is still needed for sizing a high-multiplicity query.
+      matchCount += hits;
+    } else if (hits >= 16 && hits * 8 >= validCount) {
+      if (outIndex) {
+        const uint32_t offset = matchSlot * FlushElements * sizeof(IdType);
+        auto rr = matchRowsBuffer_.GetWithOffset<IdType>(FlushElements, offset);
+        auto cc = matchColsBuffer_.GetWithOffset<IdType>(FlushElements, offset);
+        auto dd = matchDataBuffer_.GetWithOffset<IdType>(FlushElements, offset);
+        CopyOut(rr, cc, dd, matchBase + flushCount, outIndex, matchSlot);
+        matchSlotsInFlight |= 1U << matchSlot;
+        flushCount += outIndex;
+        outIndex = 0;
+        WaitForMatchSlot(matchSlot, matchSlotsInFlight);
+      }
+      const uint32_t take = hits < matchCapacity - matchCount ? hits : matchCapacity - matchCount;
+      EmitDense(maskWords, start, validCount, queryRow, queryCol, matchBase + flushCount, take);
+      matchCount += hits;
+      flushCount += take;
+    } else if (hits) {
       uint32_t matchOffset = matchSlot * FlushElements * sizeof(IdType);
       LocalTensor<IdType> matchRows = matchRowsBuffer_.GetWithOffset<IdType>(FlushElements, matchOffset);
       LocalTensor<IdType> matchCols = matchColsBuffer_.GetWithOffset<IdType>(FlushElements, matchOffset);
@@ -192,7 +216,7 @@ class KernelCOOQueryMatch {
         while (bits != 0) {
           const uint32_t bit = static_cast<uint32_t>(GetSFFValue<1>(bits));
           bits &= bits - 1;
-          const uint32_t cooIndex = start + word * 64 + bit;
+          const uint64_t cooIndex = start + word * 64 + bit;
           if (matchCount < matchCapacity) {
             matchRows.SetValue(outIndex, queryRow);
             matchCols.SetValue(outIndex, queryCol);
@@ -217,6 +241,54 @@ class KernelCOOQueryMatch {
     }
     SetFlag<HardEvent::S_V>(scalarToVectorEvent_);
     WaitFlag<HardEvent::S_V>(scalarToVectorEvent_);
+  }
+
+  __aicore__ inline void EmitDense(
+      LocalTensor<uint64_t> bits, uint64_t start, uint32_t length, IdType row,
+      IdType col, uint64_t position, uint32_t remaining) {
+    auto rr = denseBuf_.Get<IdType>(), cc = rr[TileLength], ids = rr[2 * TileLength];
+    auto packed = rr[3 * TileLength];
+    auto pattern = rr[4 * TileLength].template ReinterpretCast<uint64_t>();
+    dgl_ascend::Fill(rr, row, remaining);
+    dgl_ascend::Fill(cc, col, remaining);
+    if (hasData_) {
+      DataCopyPad(ids, dataGm_[start],
+                  DataCopyExtParams{1, static_cast<uint32_t>(length * sizeof(IdType)), 0, 0, 0},
+                  DataCopyPadExtParams<IdType>{false, 0, 0, 0});
+    } else dgl_ascend::Range(ids, static_cast<IdType>(start), length);
+    PipeBarrier<PIPE_ALL>();
+    const DataCopyExtParams bulk{1, static_cast<uint32_t>(remaining * sizeof(IdType)), 0, 0, 0};
+    DataCopyPad(matchRowsGm_[position], rr, bulk);
+    DataCopyPad(matchColsGm_[position], cc, bulk);
+    if (remaining == length) {
+      DataCopyPad(matchDataGm_[position], ids, bulk);
+      PipeBarrier<PIPE_ALL>();
+      return;
+    }
+    constexpr uint32_t per = 64 / (sizeof(IdType) / 4);
+    for (uint32_t i = 0; i < length && remaining; i += per) {
+      const uint32_t n = length - i < per ? length - i : per;
+      uint64_t selected = bits.GetValue(i / 64) >> (i % 64);
+      if constexpr (sizeof(IdType) == 8) selected &= 0xffffffffULL;
+      uint32_t count = GetBitCount<1>(selected);
+      if (!count) continue;
+      auto data = ids[i];
+      if (count != n) {
+        pattern.SetValue(0, sizeof(IdType) == 8 ? dgl_ascend::PairMask(selected) : selected);
+        SetFlag<HardEvent::S_V>(scalarToVectorEvent_);
+        WaitFlag<HardEvent::S_V>(scalarToVectorEvent_);
+        dgl_ascend::CompactIds(packed, data, pattern.template ReinterpretCast<uint32_t>(), n);
+        SetFlag<HardEvent::V_MTE3>(0);
+        WaitFlag<HardEvent::V_MTE3>(0);
+        data = packed;
+      }
+      if (count > remaining) count = remaining;
+      DataCopyPad(matchDataGm_[position], data,
+                  DataCopyExtParams{1, static_cast<uint32_t>(count * sizeof(IdType)), 0, 0, 0});
+      PipeBarrier<PIPE_ALL>();
+      position += count;
+      remaining -= count;
+    }
   }
 
   __aicore__ inline void WaitForMatchSlot(
@@ -255,6 +327,9 @@ class KernelCOOQueryMatch {
 
   TPipe* pipe_ = nullptr;
 
+  TBuf<TPosition::VECCALC> denseBuf_;
+  GlobalTensor<IdType> dataGm_;
+  const __gm__ uint64_t* exactOffsets_ = nullptr;
   TBuf<TPosition::VECCALC> rowsBuffer_;
   TBuf<TPosition::VECCALC> colsBuffer_;
   TBuf<TPosition::VECCALC> maskBuffer_;
@@ -284,8 +359,8 @@ class KernelCOOQueryMatch {
   const __gm__ IdType* queryCols_ = nullptr;
   const __gm__ IdType* cooData_ = nullptr;
 
-  uint32_t nnz_ = 0;
-  uint32_t queryCount_ = 0;
+  uint64_t nnz_ = 0;
+  uint64_t queryCount_ = 0;
   bool hasData_ = false;
 };
 
@@ -354,7 +429,6 @@ class KernelCOOQueryGather {
  public:
   __aicore__ inline void Init(GM_ADDR matchRows, GM_ADDR matchCols, GM_ADDR matchData, GM_ADDR output_offsets, GM_ADDR outRows, GM_ADDR outCols, GM_ADDR outData, GM_ADDR tiling_ptr, TPipe* pipe) {
     pipe_ = pipe;
-    if (GetBlockIdx() != 0) return;
 
     const __gm__ COOGetDataAndIndicesTiling* tiling = reinterpret_cast<const __gm__ COOGetDataAndIndicesTiling*>(tiling_ptr);
     queryCount_ = tiling->queryCount;
@@ -382,11 +456,11 @@ class KernelCOOQueryGather {
   }
 
   __aicore__ inline void Process() {
-    if (GetBlockIdx() != 0) return;
     const uint32_t blockCount = GetBlockNum();
     uint32_t copyOutTileIndex = 0;
 
-    for (uint32_t block = 0; block < blockCount; ++block) {
+    const uint32_t block = GetBlockIdx();
+    {
       const uint64_t queryBegin = static_cast<uint64_t>(queryCount_) * block / blockCount;
       uint64_t sourceIndex = queryBegin * DefaultMatchesPerQuery;
       uint64_t outputIndex = outputOffsets_[block];
@@ -466,7 +540,7 @@ class KernelCOOQueryGather {
   const __gm__ uint64_t* outputOffsets_ = nullptr;
   int32_t mte2ToMte3Events_[BufferNum];
   int32_t mte3ToMte2Events_[BufferNum];
-  uint32_t queryCount_ = 0;
+  uint64_t queryCount_ = 0;
 };
 
 }  // namespace
@@ -475,13 +549,13 @@ extern "C" __global__ __aicore__ void
 coo_getData_and_indices(uint32_t operation, GM_ADDR cooRows, GM_ADDR cooCols, GM_ADDR queryRows, GM_ADDR queryCols, GM_ADDR cooData, GM_ADDR mask, GM_ADDR offsets, GM_ADDR outRows, GM_ADDR outCols, GM_ADDR outData, GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   TPipe pipe;
-  if (operation == 0) {
+  if (operation == 0 || operation == 4) {
     KernelCOOQueryMatch<int32_t> op;
-    op.Init(cooRows, cooCols, queryRows, queryCols, cooData, mask, offsets, outRows, outCols, tiling, &pipe);
+    op.Init(cooRows, cooCols, queryRows, queryCols, cooData, mask, offsets, outRows, outCols, tiling, &pipe, operation >= 4 ? outData : nullptr);
     op.Process();
-  } else if (operation == 1) {
+  } else if (operation == 1 || operation == 5) {
     KernelCOOQueryMatch<int64_t> op;
-    op.Init(cooRows, cooCols, queryRows, queryCols, cooData, mask, offsets, outRows, outCols, tiling, &pipe);
+    op.Init(cooRows, cooCols, queryRows, queryCols, cooData, mask, offsets, outRows, outCols, tiling, &pipe, operation >= 4 ? outData : nullptr);
     op.Process();
   } else if (operation == 2) {
     KernelCOOQueryGather<int32_t> op;

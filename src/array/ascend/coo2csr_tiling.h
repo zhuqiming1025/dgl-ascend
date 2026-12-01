@@ -30,6 +30,9 @@ constexpr uint32_t kReduceWordsPerBlock = 2;  // [min, max]
 constexpr uint32_t kCacheLineBytes = 64;
 // Sentinel pair written by blocks whose row range saw no edge (host
 // treats min == kReduceEmpty as "skip this block's reduction").
+// Six radix bits keep all per-bucket scatter buffers in a single core's UB.
+constexpr uint32_t kCooRadixBits = 6;
+constexpr uint32_t kCooRadixBins = 1U << kCooRadixBits;
 constexpr uint32_t kReduceEmpty = 0xFFFFFFFFu;
 
 #endif  // COO2CSR_TILING_H

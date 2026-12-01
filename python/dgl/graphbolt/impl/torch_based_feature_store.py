@@ -34,6 +34,10 @@ class _Waiter:
         return values
 
 
+from . import npu_host
+from .npu_cache import DeviceResult
+
+
 class TorchBasedFeature(Feature):
     r"""A wrapper of pytorch based feature.
 
@@ -112,6 +116,8 @@ class TorchBasedFeature(Feature):
         # truly in-place, we need to use cudaHostRegister. Then, we need to use
         # cudaHostUnregister to unpin the tensor in the destructor.
         # https://github.com/pytorch/pytorch/issues/32167#issuecomment-753551842
+        for owner in getattr(self, "_npu_pinned", {}).values():
+            owner.unpin_memory_()
         for tensor in self._is_inplace_pinned:
             assert self._inplace_unpinner(tensor.data_ptr()) == 0
 
@@ -135,7 +141,7 @@ class TorchBasedFeature(Feature):
         """
         if ids is None:
             if self._tensor.is_pinned():
-                return self._tensor.cuda()
+                return self._tensor.to("npu" if npu_host.npu_only() else "cuda")
             return self._tensor
         return index_select(self._tensor, ids)
 
@@ -165,6 +171,12 @@ class TorchBasedFeature(Feature):
         >>> assert stage + 1 == feature.read_async_num_stages(ids.device)
         >>> result = future.wait()  # result contains the read values.
         """
+        if ids.device.type == "npu":
+            if self._tensor.device == ids.device:
+                yield torch.ops.graphbolt.index_select_async(self._tensor, ids)
+            else:
+                yield npu_host.submit(ids.device, self.read, ids)
+            return
         assert self._tensor.device.type == "cpu"
         if ids.is_cuda and self.is_pinned():
             current_stream = torch.cuda.current_stream()
@@ -264,6 +276,9 @@ class TorchBasedFeature(Feature):
             updated.
         """
         if ids is None:
+            for owner in getattr(self, "_npu_pinned", {}).values():
+                owner.unpin_memory_()
+            self._npu_pinned = {}
             self._tensor = value
         else:
             assert ids.shape[0] == value.shape[0], (
@@ -274,6 +289,17 @@ class TorchBasedFeature(Feature):
                 f"The size of the feature is {self.size()}, "
                 f"while the size of the value is {value.size()[1:]}."
             )
+            if self._tensor.device.type == "cpu" and ids.device.type == "npu":
+                if value.device != ids.device:
+                    raise ValueError(
+                        "NPU feature updates require values on the index device"
+                    )
+                alias = npu_host.mapped(self._tensor, ids.device)
+                try:
+                    alias.index_copy_(0, ids.long(), value)
+                finally:
+                    torch.npu.current_stream(ids.device).synchronize()
+                return
             if self._tensor.is_pinned() and value.is_cuda and ids.is_cuda:
                 raise NotImplementedError(
                     "Update the feature on pinned CPU memory by GPU is not "
@@ -300,6 +326,11 @@ class TorchBasedFeature(Feature):
         # truly in-place, we need to use cudaHostRegister. Then, we need to use
         # cudaHostUnregister to unpin the tensor in the destructor.
         # https://github.com/pytorch/pytorch/issues/32167#issuecomment-753551842
+        if npu_host.npu_only():
+            if not hasattr(self, "_npu_pinned"):
+                self._npu_pinned = {}
+            npu_host.pin_inplace(self._tensor, self._npu_pinned)
+            return self
         x = self._tensor
         if not x.is_pinned() and x.device.type == "cpu":
             assert (
@@ -320,12 +351,19 @@ class TorchBasedFeature(Feature):
 
     def is_pinned(self):
         """Returns True if the stored feature is pinned."""
-        return self._tensor.is_pinned()
+        return (
+            bool(getattr(self, "_npu_pinned", {})) or self._tensor.is_pinned()
+        )
 
     def to(self, device):  # pylint: disable=invalid-name
         """Copy `TorchBasedFeature` to the specified device."""
         # copy.copy is a shallow copy so it does not copy tensor memory.
         self2 = copy.copy(self)
+        if hasattr(self2, "_npu_pinned"):
+            del self2._npu_pinned
+        if device == "pinned" and npu_host.npu_only():
+            self2._tensor = self._tensor.to("cpu", copy=True)
+            return self2.pin_memory_()
         if device == "pinned":
             self2._tensor = self2._tensor.pin_memory()
         else:
@@ -414,6 +452,9 @@ class DiskBasedFeature(Feature):
         """
         if ids is None:
             return self._tensor
+        elif ids.device.type == "npu":
+            # The host submits disk offsets. Transfer only the requested rows.
+            return self.read(ids.cpu()).to(ids.device)
         elif torch.ops.graphbolt.detect_io_uring():
             try:
                 return self._ondisk_npy_array.index_select(ids).wait()
@@ -448,6 +489,23 @@ class DiskBasedFeature(Feature):
         >>> assert stage + 1 == feature.read_async_num_stages(ids.device)
         >>> result = future.wait()  # result contains the read values.
         """
+        if ids.device.type == "npu":
+            device = ids.device
+            host_ids = ids.to("cpu", non_blocking=True)
+            copied = torch.npu.current_stream(device).record_event()
+            yield
+            copied.synchronize()
+            if torch.ops.graphbolt.detect_io_uring():
+                read = self._ondisk_npy_array.index_select(host_ids)
+            else:
+                read = torch.ops.graphbolt.index_select_async(
+                    self._tensor, host_ids
+                )
+            yield
+            yield DeviceResult(
+                read.wait().to(device, non_blocking=True), device
+            )
+            return
         assert torch.ops.graphbolt.detect_io_uring()
         if ids.is_cuda:
             ids_device = ids.device
@@ -492,7 +550,7 @@ class DiskBasedFeature(Feature):
         int
             The number of stages of the read_async operation.
         """
-        return 3 if ids_device.type == "cuda" else 1
+        return 3 if ids_device.type in ("cuda", "npu") else 1
 
     def size(self):
         """Get the size of the feature.

@@ -213,7 +213,9 @@ private:
         AscendC::LocalTensor<float> a2Local = a2Queue.DeQue<float>();
         AscendC::LocalTensor<float> b2Local = b2Queue.DeQue<float>();
         AscendC::MmadParams mp;
-        mp.m = static_cast<uint16_t>(actualRows);
+        // A single M row selects GEMV on the Cube. Keep our ordinary tiled
+        // matrix layout and let Fixpipe discard the additional result row.
+        mp.m = static_cast<uint16_t>(actualRows == 1 ? 2 : actualRows);
         mp.n = static_cast<uint16_t>(nChunk);
         mp.k = static_cast<uint16_t>(kChunk);
         mp.cmatrixInitVal = initC;
@@ -429,7 +431,9 @@ private:
         AscendC::LocalTensor<float> a2Local = a2Queue.DeQue<float>();
         AscendC::LocalTensor<float> b2Local = b2Queue.DeQue<float>();
         AscendC::MmadParams mp;
-        mp.m = static_cast<uint16_t>(actualRows);
+        // A single M row selects GEMV on the Cube. Keep our ordinary tiled
+        // matrix layout and let Fixpipe discard the additional result row.
+        mp.m = static_cast<uint16_t>(actualRows == 1 ? 2 : actualRows);
         mp.n = static_cast<uint16_t>(nChunk);
         mp.k = static_cast<uint16_t>(kChunk);
         mp.cmatrixInitVal = initC;

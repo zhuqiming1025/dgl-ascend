@@ -3,6 +3,9 @@
 #include <dgl/aten/array_ops.h>
 #include <dgl/runtime/device_api.h>
 #include "../kernel_decl.h"
+#include "spmm_csr_general.h"
+#include "spmm_unified_tiling.h"
+#include "sparse_launch.h"
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -70,29 +73,8 @@ static bool use_aiv_only_sum() {
 
 // Unified SPMM kernels (template-based, FP32+FP16)
 
-// Tiling struct for unified SPMM kernel (mirrors spmm_unified_tiling.h)
-struct SpmmUnifiedAivTilingData {
-    uint32_t numDstRows;
-    uint32_t numSrcRows;
-    uint32_t featureDim;
-    uint32_t nonZeroCount;
-    uint32_t batchCount;
-    uint32_t dtype;  // 0=FP32, 1=FP16
-    uint32_t isCopyRhs;  // 0=copy_lhs (gather), 1=copy_rhs (sequential read)
-};
-struct SpmmUnifiedMaxMinTilingData {
-    uint32_t numDstRows;
-    uint32_t numSrcRows;
-    uint32_t featureDim;
-    uint32_t nonZeroCount;
-    uint32_t batchCount;
-    uint32_t dtype;
-};
-
 extern "C" uint32_t aclrtlaunch_spmm_unified_aiv(
-    uint32_t blockDim, aclrtStream stream,
-    void* feat, void* out, void* indptr, void* indices,
-    void* row_split, void* tiling);
+    uint32_t, aclrtStream, void*, void*, void*, void*, void*);
 extern "C" uint32_t aclrtlaunch_spmm_unified_max(
     uint32_t blockDim, aclrtStream stream,
     void* feat, void* out, void* indptr, void* indices,
@@ -668,389 +650,89 @@ void SpMMCsrAscend(
 }
 
 
-// Helper: cast int64 CSR to int32
-static CSRMatrix CastCSRToInt32SpMM(const CSRMatrix& csr) {
-  DGLContext cpu_ctx{kDGLCPU, 0};
-  DGLDataType int32_type{kDGLInt, 32, 1};
-  auto indptr_cpu = csr.indptr.CopyTo(cpu_ctx);
-  auto indices_cpu = csr.indices.CopyTo(cpu_ctx);
-  int64_t nnz = csr.indices->shape[0];
-  int64_t nrows = csr.num_rows;
-  NDArray indptr32_cpu = NDArray::Empty({nrows + 1}, int32_type, cpu_ctx);
-  NDArray indices32_cpu = NDArray::Empty({nnz}, int32_type, cpu_ctx);
-  const int64_t* ip = static_cast<const int64_t*>(indptr_cpu->data);
-  const int64_t* idx = static_cast<const int64_t*>(indices_cpu->data);
-  int32_t* ip32 = static_cast<int32_t*>(indptr32_cpu->data);
-  int32_t* idx32 = static_cast<int32_t*>(indices32_cpu->data);
-  for (int64_t i = 0; i <= nrows; ++i) ip32[i] = static_cast<int32_t>(ip[i]);
-  for (int64_t i = 0; i < nnz; ++i) idx32[i] = static_cast<int32_t>(idx[i]);
-  NDArray data32 = csr.data;
-  if (!IsNullArray(csr.data)) {
-    auto data_cpu = csr.data.CopyTo(cpu_ctx);
-    data32 = NDArray::Empty({nnz}, int32_type, cpu_ctx);
-    const int64_t* d = static_cast<const int64_t*>(data_cpu->data);
-    int32_t* d32 = static_cast<int32_t*>(data32->data);
-    for (int64_t i = 0; i < nnz; ++i) d32[i] = static_cast<int32_t>(d[i]);
-    data32 = data32.CopyTo(csr.indptr->ctx);
-  }
-  return CSRMatrix(nrows, csr.num_cols,
-                    indptr32_cpu.CopyTo(csr.indptr->ctx),
-                    indices32_cpu.CopyTo(csr.indptr->ctx),
-                    data32, csr.sorted);
+// Gather node features by column, or edge features by their original edge ID.
+static void SpMMCsrUnifiedSum(const CSRMatrix& csr, bool edge_features,
+                              NDArray feat, NDArray out) {
+  const auto ctx = out->ctx;
+  ascend::CheckSparseLaunch(aclrtSetDevice(ctx.device_id), "set SpMM device");
+  // Contiguous batch dimensions can share one DMA and one vector reduction.
+  // For wider rows keep the feature-sized tiles that fit in unified buffer.
+  const auto row_width = out.NumElements() / csr.num_rows;
+  const uint32_t width = row_width <= 1024 ? row_width : feat->shape[feat->ndim - 1];
+  const uint32_t batch = row_width / width;
+  const bool sequential = edge_features && !CSRHasData(csr);
+  IdArray index = edge_features ? csr.data : csr.indices;
+  const SpmmUnifiedAivTilingData t{
+      static_cast<uint32_t>(csr.num_rows), static_cast<uint32_t>(feat->shape[0]),
+      width,
+      static_cast<uint32_t>(csr.indices.NumElements()), batch,
+      feat->dtype.bits == 32 ? DTYPE_FP32 : DTYPE_FP16, sequential, csr.indptr->dtype.bits};
+  runtime::Workspace<void> config(runtime::DeviceAPI::Get(ctx), ctx, sizeof(t));
+  ascend::CheckSparseLaunch(aclrtMemcpy(config.get(), sizeof(t), &t, sizeof(t),
+      ACL_MEMCPY_HOST_TO_DEVICE), "copy SpMM tiling");
+  const auto stream = runtime::getCurrentAscendStream();
+  ascend::CheckSparseLaunch(aclrtlaunch_spmm_unified_aiv(
+      ascend::SparseBlockCount(ctx, csr.num_rows), stream, ascend::SparsePointer(feat),
+      ascend::SparsePointer(out), ascend::SparsePointer(csr.indptr),
+      ascend::SparsePointer(index), config.get()), "spmm_unified_aiv");
+  ascend::CheckSparseLaunch(aclrtSynchronizeStream(stream), "synchronize SpMM");
 }
 
-// Helper: gather NDArray by index, supporting multi-dimensional tensors
-// For multi-dim tensors, copies to CPU, gathers, copies back (small overhead
-// compared to the NPU kernel itself for typical graph sizes)
-static NDArray GatherByIndex(NDArray src, NDArray index) {
-  if (IsNullArray(index)) return src;
-  if (src->ndim <= 1) return IndexSelect(src, index);
-
-  // Multi-dim gather on CPU (dtype-agnostic: use byte-level memcpy)
-  DGLContext cpu_ctx{kDGLCPU, 0};
-  NDArray src_cpu = src.CopyTo(cpu_ctx);
-  NDArray idx_cpu = index.CopyTo(cpu_ctx);
-
-  const int32_t* idx_ptr = idx_cpu.Ptr<int32_t>();
-  int64_t nnz = index->shape[0];
-  int64_t feat_dim = 1;
-  for (int i = 1; i < src->ndim; ++i) feat_dim *= src->shape[i];
-  int64_t dtype_bytes = src->dtype.bits / 8;
-
-  // Create output on CPU
-  std::vector<int64_t> out_shape(src->ndim);
-  out_shape[0] = nnz;
-  for (int i = 1; i < src->ndim; ++i) out_shape[i] = src->shape[i];
-  NDArray out_cpu = NDArray::Empty(out_shape, src->dtype, cpu_ctx);
-
-  const char* src_bytes = static_cast<const char*>(src_cpu->data);
-  char* out_bytes = static_cast<char*>(out_cpu->data);
-  int64_t row_bytes = feat_dim * dtype_bytes;
-  for (int64_t i = 0; i < nnz; ++i) {
-    int32_t eid = idx_ptr[i];
-    std::memcpy(out_bytes + i * row_bytes, src_bytes + eid * row_bytes,
-                row_bytes);
-  }
-
-  // Copy back to NPU
-  return out_cpu.CopyTo(src->ctx);
-}
-
-// ============================================================================
-// SpMMCsrUnified — unified NPU kernel for FP32 and FP16
-// Uses spmm_unified_aiv (sum) / spmm_unified_max / spmm_unified_min
-// All paths use pure Vector Core, Cube+Vector reserved for future
-// ============================================================================
-static std::vector<uint32_t> BuildRowSplitUnified(
-    const uint32_t* indptr, int64_t num_rows, uint32_t coreCount,
-    aclrtStream stream) {
-  std::vector<uint32_t> host_indptr(num_rows + 1);
-  aclrtMemcpy(host_indptr.data(), sizeof(uint32_t) * (num_rows + 1),
-              indptr, sizeof(uint32_t) * (num_rows + 1), ACL_MEMCPY_DEVICE_TO_HOST);
-  // Build balanced partition by nnz across vector cores
-  std::vector<uint32_t> split(coreCount + 1, 0);
-  split[coreCount] = static_cast<uint32_t>(num_rows);
-  uint32_t total_nnz = host_indptr.back();
-  for (uint32_t part = 1; part < coreCount; ++part) {
-    uint32_t target = static_cast<uint32_t>(
-        (static_cast<uint64_t>(part) * total_nnz) / coreCount);
-    split[part] = static_cast<uint32_t>(
-        std::lower_bound(host_indptr.begin(), host_indptr.end(), target) -
-        host_indptr.begin());
-  }
-  return split;
-}
-
-template <typename IdType, typename DType>
-static void SpMMCsrUnified(
-    const std::string& op, const std::string& reduce,
-    const CSRMatrix& csr, NDArray ufeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-  if (!((op == "copy_lhs" || op == "copy_rhs") &&
-        (reduce == "sum" || reduce == "max" || reduce == "min"))) {
-    LOG(FATAL) << "SpMMCsrUnified only supports copy_lhs/copy_rhs + sum/max/min";
-  }
-
-  DGLContext ctx = out->ctx;
-  ASCEND_CALL(aclrtSetDevice(ctx.device_id));
-
-  int64_t num_rows = csr.num_rows;
-  int64_t num_cols = csr.num_cols;
-  int64_t nnz = csr.indices->shape[0];
-  bool use_bspmm = (ufeat->ndim == 3);
-  int64_t batch_count = use_bspmm ? ufeat->shape[1] : 1;
-  int64_t feat_dim = use_bspmm ? ufeat->shape[2] : ((out->ndim > 1) ? out->shape[1] : 1);
-
-  if (num_rows == 0 || nnz == 0) {
-    aclrtMemsetAsync(out->data, out.GetSize(), 0, out.GetSize(), nullptr);
-    return;
-  }
-
-  aclrtStream stream = nullptr;
-
-  // Get vector core count dynamically (compatible with A2/A3)
-  uint32_t vecCoreCount = GetVectorCoreCount(ctx.device_id);
-
-  // Build row split for load balancing
-  const IdType* indptr_ptr = static_cast<const IdType*>(csr.indptr->data);
-  // Copy indptr to host for split calculation
-  std::vector<uint32_t> host_indptr(num_rows + 1);
-  // Handle int64 indptr
-  if (std::is_same<IdType, int64_t>::value) {
-    std::vector<int64_t> host_indptr64(num_rows + 1);
-    aclrtMemcpy(host_indptr64.data(), sizeof(int64_t) * (num_rows + 1),
-                indptr_ptr, sizeof(int64_t) * (num_rows + 1), ACL_MEMCPY_DEVICE_TO_HOST);
-    for (int64_t i = 0; i <= num_rows; ++i) host_indptr[i] = static_cast<uint32_t>(host_indptr64[i]);
-  } else {
-    aclrtMemcpy(host_indptr.data(), sizeof(uint32_t) * (num_rows + 1),
-                indptr_ptr, sizeof(uint32_t) * (num_rows + 1), ACL_MEMCPY_DEVICE_TO_HOST);
-  }
-
-  std::vector<uint32_t> split(vecCoreCount + 1, 0);
-  split[vecCoreCount] = static_cast<uint32_t>(num_rows);
-  uint32_t total_nnz = host_indptr.back();
-  for (uint32_t part = 1; part < vecCoreCount; ++part) {
-    uint32_t target = static_cast<uint32_t>(
-        (static_cast<uint64_t>(part) * total_nnz) / vecCoreCount);
-    split[part] = static_cast<uint32_t>(
-        std::lower_bound(host_indptr.begin(), host_indptr.end(), target) -
-        host_indptr.begin());
-  }
-
-  // Copy split to device
-  void* split_dev = nullptr;
-  ASCEND_CALL(aclrtMalloc(&split_dev, (vecCoreCount + 1) * sizeof(uint32_t), ACL_MEM_MALLOC_HUGE_FIRST));
-  ASCEND_CALL(aclrtMemcpy(split_dev, (vecCoreCount + 1) * sizeof(uint32_t), split.data(),
-                           (vecCoreCount + 1) * sizeof(uint32_t), ACL_MEMCPY_HOST_TO_DEVICE));
-
-  // Build tiling
-  SpmmUnifiedAivTilingData tiling;
-  tiling.numDstRows = static_cast<uint32_t>(num_rows);
-  tiling.numSrcRows = static_cast<uint32_t>(num_cols);
-  tiling.featureDim = static_cast<uint32_t>(feat_dim);
-  tiling.nonZeroCount = static_cast<uint32_t>(nnz);
-  tiling.batchCount = static_cast<uint32_t>(batch_count);
-  tiling.dtype = (sizeof(DType) == 4) ? 0 : 1;  // 0=FP32, 1=FP16
-  tiling.isCopyRhs = (op == "copy_rhs") ? 1 : 0;
-
-  void* tiling_dev = nullptr;
-  ASCEND_CALL(aclrtMalloc(&tiling_dev, sizeof(tiling), ACL_MEM_MALLOC_HUGE_FIRST));
-  ASCEND_CALL(aclrtMemcpy(tiling_dev, sizeof(tiling), &tiling,
-                           sizeof(tiling), ACL_MEMCPY_HOST_TO_DEVICE));
-
-  // Zero output
-  ASCEND_CALL(aclrtMemsetAsync(out->data, out.GetSize(), 0, out.GetSize(), stream));
-
-  // Launch kernel
-  uint32_t blockDim = vecCoreCount;
-  aclError err;
-  if (reduce == "sum") {
-    err = ACLRT_LAUNCH_KERNEL(spmm_unified_aiv)(
-        blockDim, stream, ufeat->data, out->data,
-        const_cast<void*>(static_cast<const void*>(csr.indptr->data)),
-        const_cast<void*>(static_cast<const void*>(csr.indices->data)),
-        split_dev, tiling_dev);
-  } else if (reduce == "max") {
-    err = ACLRT_LAUNCH_KERNEL(spmm_unified_max)(
-        blockDim, stream, ufeat->data, out->data,
-        const_cast<void*>(static_cast<const void*>(csr.indptr->data)),
-        const_cast<void*>(static_cast<const void*>(csr.indices->data)),
-        split_dev, tiling_dev);
-  } else {
-    err = ACLRT_LAUNCH_KERNEL(spmm_unified_min)(
-        blockDim, stream, ufeat->data, out->data,
-        const_cast<void*>(static_cast<const void*>(csr.indptr->data)),
-        const_cast<void*>(static_cast<const void*>(csr.indices->data)),
-        split_dev, tiling_dev);
-  }
-  if (err != ACL_SUCCESS) {
-    LOG(FATAL) << "spmm_unified_" << reduce << " launch failed: " << err;
-  }
-  ASCEND_CALL(aclrtSynchronizeStream(stream));
-  ASCEND_CALL(aclrtFree(split_dev));
-  ASCEND_CALL(aclrtFree(tiling_dev));
-}
-
-// Template specializations for CSR SpMM
-template <>
-void SpMMCsr<kDGLAscend, int32_t, float>(
+template <typename Id, typename T>
+void SpMMCsrDispatch(
     const std::string& op, const std::string& reduce, const BcastOff& bcast,
     const CSRMatrix& csr, NDArray ufeat, NDArray efeat, NDArray out,
     std::vector<NDArray> out_aux) {
-  if ((op == "copy_lhs" || op == "copy_rhs") &&
-      (reduce == "sum" || reduce == "max" || reduce == "min") &&
-      (op == "copy_lhs" ? ufeat->ndim : efeat->ndim) <= 3) {
-    NDArray feat;
-    if (op == "copy_rhs") {
-      // InCSR's data array contains edge reorder index from COOToCSR.
-      // Use it to gather efeat into CSC row order: feat[j] = efeat[data[j]]
-      feat = IsNullArray(csr.data) ? efeat : GatherByIndex(efeat, csr.data);
-    } else {
-      feat = ufeat;
-    }
-    SpMMCsrUnified<int32_t, float>(op, reduce, csr, feat, out, out_aux);
-  } else {
-    // CPU fallback for non-copy_lhs ops or multi-dim features
-    DGLContext cpu_ctx{kDGLCPU, 0};
-    CSRMatrix csr_cpu = csr.CopyTo(cpu_ctx);
-    NDArray ufeat_cpu = IsNullArray(ufeat) ? ufeat : ufeat.CopyTo(cpu_ctx);
-    NDArray efeat_cpu = IsNullArray(efeat) ? efeat : efeat.CopyTo(cpu_ctx);
-    NDArray out_cpu = out.CopyTo(cpu_ctx);
-    std::vector<NDArray> out_aux_cpu;
-    for (auto& a : out_aux) out_aux_cpu.push_back(IsNullArray(a) ? a : a.CopyTo(cpu_ctx));
-    SpMMCsr<kDGLCPU, int32_t, float>(op, reduce, bcast, csr_cpu,
-                                      ufeat_cpu, efeat_cpu, out_cpu, out_aux_cpu);
-    out_cpu.CopyTo(out);
-    for (size_t i = 0; i < out_aux.size(); ++i) {
-      if (!IsNullArray(out_aux[i]) && !IsNullArray(out_aux_cpu[i]))
-        out_aux_cpu[i].CopyTo(out_aux[i]);
+  if (!out.NumElements()) return;
+  if (out->dtype.code == kDGLFloat && out->dtype.bits <= 32 && reduce == "sum" &&
+      (op == "copy_lhs" || op == "copy_rhs")) {
+    const bool edge_features = op == "copy_rhs";
+    const auto feat = edge_features ? efeat : ufeat;
+    CHECK_SAME_CONTEXT(feat, out);
+    CHECK_SAME_DTYPE(feat, out);
+    CHECK_SAME_CONTEXT(csr.indptr, out);
+    CHECK(csr.indptr.IsContiguous() && csr.indices.IsContiguous());
+    if (edge_features && CSRHasData(csr)) CHECK(csr.data.IsContiguous());
+    CHECK_EQ(feat->shape[0], edge_features ? csr.indices.NumElements() : csr.num_cols);
+    CHECK_EQ(out->shape[0], csr.num_rows);
+    CHECK_EQ(feat->ndim, out->ndim);
+    for (int i = 1; i < feat->ndim; ++i) CHECK_EQ(feat->shape[i], out->shape[i]);
+    CHECK(feat.IsContiguous() && out.IsContiguous()) << "SpMM requires contiguous features";
+    // DMA handles partial rows. The last dimension fits in UB and CSR loop
+    // counters fit in 32 bits; the kernel computes feature offsets in 64 bits.
+    if ((feat->ndim == 2 || feat->ndim == 3) && feat->shape[feat->ndim - 1] <= 1024 &&
+        feat->shape[0] <= INT32_MAX && (feat->ndim == 2 || feat->shape[1] <= INT32_MAX) &&
+        csr.num_rows <= INT32_MAX && csr.indices.NumElements() <= INT32_MAX) {
+      SpMMCsrUnifiedSum(csr, edge_features, feat, out);
+      return;
     }
   }
+  SpMMCsrGeneral(op, reduce, bcast, csr, ufeat, efeat, out, out_aux);
 }
 
-template <>
-void SpMMCsr<kDGLAscend, int32_t, uint16_t>(
-    const std::string& op, const std::string& reduce, const BcastOff& bcast,
-    const CSRMatrix& csr, NDArray ufeat, NDArray efeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-  // FP16 copy_rhs: not supported on NPU (SpMMCsrAscend only does copy_lhs,
-  // SpMMCsrUnified only supports float). Falls back to CPU for correctness.
-  // CPU uint16_t SpMMCsr is not instantiated, so LOG(FATAL) for now.
-  // FP32 copy_rhs is fully supported via SpMMCsrUnified.
-  if (op == "copy_rhs") {
-    LOG(FATAL) << "FP16 copy_rhs not supported on Ascend NPU. "
-               << "Use FP32 for copy_e_sum operations.";
+#define DEFINE_SPMM(Id, T)                                                  \
+  template <>                                                               \
+  void SpMMCsr<kDGLAscend, Id, T>(                                          \
+      const std::string& op, const std::string& reduce, const BcastOff& bc,  \
+      const CSRMatrix& csr, NDArray u, NDArray e, NDArray out,               \
+      std::vector<NDArray> args) {                                          \
+    SpMMCsrDispatch<Id, T>(op, reduce, bc, csr, u, e, out, args);            \
+  }                                                                         \
+  template <>                                                               \
+  void SpMMCoo<kDGLAscend, Id, T>(                                          \
+      const std::string& op, const std::string& reduce, const BcastOff& bc,  \
+      const COOMatrix& coo, NDArray u, NDArray e, NDArray out,               \
+      std::vector<NDArray> args) {                                          \
+    SpMMCsrDispatch<Id, T>(op, reduce, bc, COOToCSR(COOTranspose(coo)),      \
+                            u, e, out, args);                               \
   }
-  SpMMCsrAscend<int32_t, uint16_t>(op, reduce, bcast, csr, ufeat, efeat, out, out_aux);
-}
-
-template <>
-void SpMMCsr<kDGLAscend, int64_t, uint16_t>(
-    const std::string& op, const std::string& reduce, const BcastOff& bcast,
-    const CSRMatrix& csr, NDArray ufeat, NDArray efeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-  CSRMatrix csr32 = CastCSRToInt32SpMM(csr);
-  if (op == "copy_rhs") {
-    LOG(FATAL) << "FP16 copy_rhs not supported on Ascend NPU. "
-               << "Use FP32 for copy_e_sum operations.";
-  }
-  SpMMCsrAscend<int32_t, uint16_t>(op, reduce, bcast, csr32, ufeat, efeat, out, out_aux);
-}
-
-template <>
-void SpMMCsr<kDGLAscend, int64_t, float>(
-    const std::string& op, const std::string& reduce, const BcastOff& bcast,
-    const CSRMatrix& csr, NDArray ufeat, NDArray efeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-  CSRMatrix csr32 = CastCSRToInt32SpMM(csr);
-  if ((op == "copy_lhs" || op == "copy_rhs") &&
-      (reduce == "sum" || reduce == "max" || reduce == "min") &&
-      (op == "copy_lhs" ? ufeat->ndim : efeat->ndim) <= 3) {
-    NDArray feat;
-    if (op == "copy_rhs") {
-      feat = IsNullArray(csr32.data) ? efeat : GatherByIndex(efeat, csr32.data);
-    } else {
-      feat = ufeat;
-    }
-    SpMMCsrUnified<int32_t, float>(op, reduce, csr32, feat, out, out_aux);
-  } else {
-    DGLContext cpu_ctx{kDGLCPU, 0};
-    CSRMatrix csr32_cpu = csr32.CopyTo(cpu_ctx);
-    NDArray ufeat_cpu = IsNullArray(ufeat) ? ufeat : ufeat.CopyTo(cpu_ctx);
-    NDArray efeat_cpu = IsNullArray(efeat) ? efeat : efeat.CopyTo(cpu_ctx);
-    NDArray out_cpu = out.CopyTo(cpu_ctx);
-    std::vector<NDArray> out_aux_cpu;
-    for (auto& a : out_aux) out_aux_cpu.push_back(IsNullArray(a) ? a : a.CopyTo(cpu_ctx));
-    SpMMCsr<kDGLCPU, int32_t, float>(op, reduce, bcast, csr32_cpu,
-                                      ufeat_cpu, efeat_cpu, out_cpu, out_aux_cpu);
-    out_cpu.CopyTo(out);
-    for (size_t i = 0; i < out_aux.size(); ++i) {
-      if (!IsNullArray(out_aux[i]) && !IsNullArray(out_aux_cpu[i]))
-        out_aux_cpu[i].CopyTo(out_aux[i]);
-    }
-  }
-}
-
-template <>
-void SpMMCsr<kDGLAscend, int32_t, double>(
-    const std::string& op, const std::string& reduce, const BcastOff& bcast,
-    const CSRMatrix& csr, NDArray ufeat, NDArray efeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-    LOG(FATAL) << "Double precision not fully supported on Ascend yet.";
-}
-
-template <>
-void SpMMCsr<kDGLAscend, int64_t, double>(
-    const std::string& op, const std::string& reduce, const BcastOff& bcast,
-    const CSRMatrix& csr, NDArray ufeat, NDArray efeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-    LOG(FATAL) << "Double precision not fully supported on Ascend yet.";
-}
-
-
-/**
- * @brief Ascend implementation of SpMM on COO format.
- * 
- * @note Not implemented yet. COO format SpMM operations will fall back to error.
- * @todo Implement COO SpMM with CPU fallback or native Ascend kernels
- */
-template <typename IdType, typename DType>
-void SpMMCooAscend(
-    const std::string& op, const std::string& reduce, const BcastOff& bcast,
-    const COOMatrix& coo, NDArray ufeat, NDArray efeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-  LOG(FATAL) << "SpMMCoo on Ascend is not implemented yet. "
-             << "Op: " << op << ", Reduce: " << reduce;
-}
-
-// Template specializations for COO SpMM (not implemented)
-template <>
-void SpMMCoo<kDGLAscend, int32_t, uint16_t>(
-    const std::string& op, const std::string& reduce, const BcastOff& bcast,
-    const COOMatrix& coo, NDArray ufeat, NDArray efeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-  SpMMCooAscend<int32_t, uint16_t>(op, reduce, bcast, coo, ufeat, efeat, out, out_aux);
-}
-
-template <>
-void SpMMCoo<kDGLAscend, int64_t, uint16_t>(
-    const std::string& op, const std::string& reduce, const BcastOff& bcast,
-    const COOMatrix& coo, NDArray ufeat, NDArray efeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-  SpMMCooAscend<int64_t, uint16_t>(op, reduce, bcast, coo, ufeat, efeat, out, out_aux);
-}
-
-template <>
-void SpMMCoo<kDGLAscend, int32_t, float>(
-    const std::string& op, const std::string& reduce, const BcastOff& bcast,
-    const COOMatrix& coo, NDArray ufeat, NDArray efeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-  SpMMCooAscend<int32_t, float>(op, reduce, bcast, coo, ufeat, efeat, out, out_aux);
-}
-
-template <>
-void SpMMCoo<kDGLAscend, int64_t, float>(
-    const std::string& op, const std::string& reduce, const BcastOff& bcast,
-    const COOMatrix& coo, NDArray ufeat, NDArray efeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-  SpMMCooAscend<int64_t, float>(op, reduce, bcast, coo, ufeat, efeat, out, out_aux);
-}
-
-template <>
-void SpMMCoo<kDGLAscend, int32_t, double>(
-    const std::string& op, const std::string& reduce, const BcastOff& bcast,
-    const COOMatrix& coo, NDArray ufeat, NDArray efeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-    LOG(FATAL) << "Double precision not fully supported on Ascend yet.";
-}
-
-template <>
-void SpMMCoo<kDGLAscend, int64_t, double>(
-    const std::string& op, const std::string& reduce, const BcastOff& bcast,
-    const COOMatrix& coo, NDArray ufeat, NDArray efeat, NDArray out,
-    std::vector<NDArray> out_aux) {
-    LOG(FATAL) << "Double precision not fully supported on Ascend yet.";
-}
+DEFINE_SPMM(int32_t, float)
+DEFINE_SPMM(int64_t, float)
+DEFINE_SPMM(int32_t, uint16_t)
+DEFINE_SPMM(int64_t, uint16_t)
+DEFINE_SPMM(int32_t, double)
+DEFINE_SPMM(int64_t, double)
+#undef DEFINE_SPMM
 
 } // namespace aten
 } // namespace dgl

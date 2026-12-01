@@ -30,6 +30,7 @@ aclrtStream getCurrentAscendStream();
 #include "to_block_ascend.h"
 #include "../to_block.h"
 #include "../../../array/ascend/to_block_tiling.h"
+#include "../../../array/ascend/sparse_structure.h"
 
 #include <dgl/array.h>
 #include <dgl/aten/array_ops.h>
@@ -107,33 +108,8 @@ inline int64_t MaxHashCapacityForDtype(uint32_t dtype_bytes) {
   return kToBlockMaxHashCapacity;  // 8192
 }
 
-// Computes hash capacity: power-of-two >= 3*num_ids, capped at the UB limit.
-// This matches CPU's ~4-6x capacity for good load factor.
-//
-// R2: If the requested capacity exceeds the single-band UB budget, the
-// host-side fails fast with a clear error instead of launching a kernel
-// whose hash table would saturate and hang. Banding (multi-band flush) is
-// a future enhancement (DESIGN.md §3.2/3.3); until then oversized graphs
-// are rejected explicitly.
-inline int64_t ComputeHashCapacity(int64_t num_ids, uint32_t dtype_bytes) {
-  if (num_ids == 0) return 16;
-  int64_t raw = NextPow2(std::max(static_cast<int64_t>(16), num_ids * 3));
-  const int64_t max_capacity = MaxHashCapacityForDtype(dtype_bytes);
-  if (raw > max_capacity) {
-    LOG(FATAL) << "to_block: candidate node count " << num_ids
-               << " exceeds the single-band hash table capacity "
-               << max_capacity << " for dtype_bytes=" << dtype_bytes
-               << ". Banding is not implemented yet; this graph is too large "
-                  "for the on-device hash table (DESIGN.md §3.2/3.3).";
-  }
-  return raw;
-}
-
-// The number of unique entries a hash table of the given capacity can hold
-// before it is considered saturated (load factor ~0.67).
-inline int64_t MaxUniqueForCapacity(int64_t capacity) {
-  return static_cast<int64_t>(
-      static_cast<double>(capacity) * kToBlockLoadFactorThreshold);
+inline int64_t ComputeHashCapacity(int64_t num_ids) {
+  return NextPow2(std::max<int64_t>(16, num_ids * 3));
 }
 
 /**
@@ -153,6 +129,50 @@ void SetupDedupTiling(
 }
 
 constexpr uint32_t kMinEdgesPerBlock = 64;
+
+// ProcessToBlock has already concatenated each type's destination prefix and
+// edge sources when generating lhs nodes. Relabel that private allocation in
+// HBM and slice it in the same relation order to recover local edge sources.
+// Supplied node lists keep their original ordering via a sorted lookup.
+template <typename IdType>
+std::tuple<std::vector<IdArray>, std::vector<IdArray>> MapLargeBlock(
+    const HeteroGraphPtr& graph, bool include_rhs, const DGLContext& ctx,
+    const std::vector<EdgeArray>& edges, const std::vector<IdArray>& src,
+    const std::vector<IdArray>& dst, std::vector<IdArray>& lhs,
+    std::vector<int64_t>& sizes) {
+  const bool generate = lhs.empty();
+  std::vector<std::pair<IdArray, IdArray>> left(src.size()), right(src.size());
+  std::vector<int64_t> offsets(src.size());
+  for (size_t t = 0; t < src.size(); ++t) {
+    if (generate) {
+      lhs.push_back(aten::Relabel_({src[t]}));
+      offsets[t] = include_rhs ? dst[t].GetSize() : 0;
+    } else {
+      left[t] = aten::Sort(lhs[t]);
+    }
+    sizes[t] = lhs[t].NumElements();
+    right[t] = aten::Sort(dst[t]);
+  }
+  std::vector<IdArray> u, v;
+  for (size_t r = 0; r < edges.size(); ++r) {
+    if (!edges[r].id.defined() || IsNullArray(edges[r].src)) {
+      u.push_back(NullArray(DGLDataTypeTraits<IdType>::dtype, ctx));
+      v.push_back(u.back());
+      continue;
+    }
+    const auto types = graph->GetEndpointTypes(r);
+    if (generate) {
+      auto compact = src[types.first];
+      u.push_back(compact.CreateView({edges[r].src.NumElements()}, compact->dtype,
+                                     offsets[types.first]));
+      offsets[types.first] += edges[r].src.GetSize();
+    } else {
+      u.push_back(aten::ascend::MapSortedIds(left[types.first], edges[r].src));
+    }
+    v.push_back(aten::ascend::MapSortedIds(right[types.second], edges[r].dst));
+  }
+  return {std::move(u), std::move(v)};
+}
 
 // ---------------------------------------------------------------------------
 // AscendIdsMapper: device-side to_block ID mapper via Ascend C kernels
@@ -176,6 +196,15 @@ struct AscendIdsMapper {
     const uint32_t dtype_bytes = static_cast<uint32_t>(sizeof(IdType));
     const uint32_t ub_avail = QueryUbAvailableBytes(ctx.device_id);
     const int64_t num_etypes = static_cast<int64_t>(edge_arrays.size());
+    const auto limit = MaxHashCapacityForDtype(dtype_bytes) / 3;
+    for (int64_t i = 0; i < num_ntypes; ++i) {
+      if (src_nodes[i].NumElements() > limit ||
+          rhs_nodes[i].NumElements() > limit) {
+        return MapLargeBlock<IdType>(
+            graph, include_rhs_in_lhs, ctx, edge_arrays, src_nodes, rhs_nodes,
+            lhs_nodes, num_nodes_per_type);
+      }
+    }
 
     // All device workspace / tiling pointers collected here; freed by
     // WorkspaceGuard on scope exit regardless of error path.
@@ -240,7 +269,7 @@ struct AscendIdsMapper {
           include_rhs_in_lhs && !aten::IsNullArray(rhs_nodes[ntype])
               ? rhs_nodes[ntype]->shape[0]
               : 0;
-      const int64_t capacity = ComputeHashCapacity(num_ids, dtype_bytes);
+      const int64_t capacity = ComputeHashCapacity(num_ids);
 
       // Allocate workspace
       NtypeWorkspace& ws = lhs_ws[ntype];
@@ -290,7 +319,7 @@ struct AscendIdsMapper {
         if (num_ids == 0) continue;
         // rhs nodes are destination nodes, treated as seeds (all unique)
         const int64_t num_seeds = num_ids;
-        const int64_t capacity = ComputeHashCapacity(num_ids, dtype_bytes);
+        const int64_t capacity = ComputeHashCapacity(num_ids);
 
         NtypeWorkspace& ws = rhs_ws[ntype];
         ws.num_ids = num_ids;

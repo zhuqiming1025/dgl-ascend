@@ -35,6 +35,12 @@ class AscendNDArrayPartitionWrapper:
             return self._array_size // self._num_parts
         return self._array_size
 
+    def get_local_indices(self, part, ctx):
+        """Global indices of the rows stored on a rank, in local row order."""
+        return self.map_to_global(
+            torch.arange(self.local_size(part), device=ctx), part
+        )
+
     @property
     def range(self):
         if self.mode == "range" and self.part_ranges is not None:
@@ -146,59 +152,45 @@ def sparse_all_to_all_push(idx, value, partition):
     assert dist.get_backend() == "hccl", "requires HCCL backend for NPU communication."
 
     if not _is_npu_tensor(idx):
-        idx = idx.to('npu')
+        idx = idx.to(value.device if _is_npu_tensor(value) else 'npu')
     if not _is_npu_tensor(value):
-        value = value.to('npu')
+        value = value.to(idx.device)
 
     perm, send_splits = partition.generate_permutation(idx)
 
     recv_splits = torch.empty_like(send_splits)
     dist.all_to_all_single(recv_splits, send_splits)
 
-    send_idx = idx[perm]
-    send_value = value[perm]
-
-    recv_splits_list = recv_splits.tolist()
-    send_splits_list = send_splits.tolist()
-    recv_sum = sum(recv_splits_list)
-
-    value_is_1d = value.dim() == 1
-    send_value_2d = send_value.unsqueeze(1) if value_is_1d else send_value
-    send_packed = torch.cat(
-        [send_idx.to(send_value.dtype).unsqueeze(1), send_value_2d], dim=1
+    send_sizes = send_splits.tolist()
+    recv_sizes = recv_splits.tolist()
+    recv_count = sum(recv_sizes)
+    # IDs must retain their integer dtype across ranks, including for half
+    # precision payloads and for node IDs beyond the FP32 exact integer range.
+    recv_idx = idx.new_empty(recv_count)
+    dist.all_to_all_single(recv_idx, idx[perm].contiguous(), recv_sizes, send_sizes)
+    recv_value = value.new_empty((recv_count, *value.shape[1:]))
+    dist.all_to_all_single(
+        recv_value, value[perm].contiguous(), recv_sizes, send_sizes
     )
-
-    recv_packed = torch.empty(
-        (recv_sum, 1 + send_value_2d.shape[1]),
-        dtype=send_value.dtype, device=send_value.device
-    )
-    dist.all_to_all_single(recv_packed, send_packed, recv_splits_list, send_splits_list)
-
-    recv_idx = recv_packed[:, 0].to(idx.dtype)
-    recv_value = recv_packed[:, 1:].squeeze(1) if value_is_1d else recv_packed[:, 1:]
 
     return recv_idx, recv_value
 
 
 def sparse_all_to_all_pull(req_idx, value, partition):
     if not dist.is_initialized() or dist.get_world_size() == 1:
-        return value[req_idx.long()]
+        return value[req_idx.to(device=value.device, dtype=torch.long)]
 
     assert dist.get_backend() == "hccl", "requires HCCL backend for NPU communication."
 
     if not _is_npu_tensor(req_idx):
-        req_idx = req_idx.to('npu')
+        req_idx = req_idx.to(value.device if _is_npu_tensor(value) else 'npu')
     if not _is_npu_tensor(value):
-        value = value.to('npu')
+        value = value.to(req_idx.device)
 
     perm, req_splits = partition.generate_permutation(req_idx)
 
-    world_size = dist.get_world_size()
-    rank = dist.get_rank()
-    all_splits_list = [torch.empty(world_size, dtype=req_splits.dtype, device=req_splits.device) for _ in range(world_size)]
-    dist.all_gather(all_splits_list, req_splits)
-    all_splits = torch.stack(all_splits_list)
-    resp_splits = all_splits[:, rank]
+    resp_splits = torch.empty_like(req_splits)
+    dist.all_to_all_single(resp_splits, req_splits)
 
     req_idx_perm = req_idx[perm]
 

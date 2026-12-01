@@ -9,6 +9,9 @@
 
 #include "../c_api_common.h"
 #include "./uvm_array_op.h"
+#ifdef DGL_USE_ASCEND
+#include "ascend/index_select.h"
+#endif
 
 using namespace dgl::runtime;
 
@@ -16,6 +19,12 @@ namespace dgl {
 namespace aten {
 
 NDArray IndexSelectCPUFromGPU(NDArray array, IdArray index) {
+#ifdef DGL_USE_ASCEND
+  if (index->ctx.device_type == kDGLAscend) {
+    CHECK_EQ(array->ctx.device_type, kDGLCPU);
+    return ascend::GatherIndexedRows(array, index);
+  }
+#endif
 #ifdef DGL_USE_CUDA
   CHECK(array.IsPinned()) << "Input array must be in pinned memory.";
   CHECK_EQ(index->ctx.device_type, kDGLCUDA) << "Index must be on the GPU.";
@@ -34,6 +43,12 @@ NDArray IndexSelectCPUFromGPU(NDArray array, IdArray index) {
 }
 
 void IndexScatterGPUToCPU(NDArray dest, IdArray index, NDArray source) {
+#ifdef DGL_USE_ASCEND
+  if (index->ctx.device_type == kDGLAscend) {
+    CHECK_EQ(dest->ctx.device_type, kDGLCPU);
+    return ascend::CopyIndexedRows(source, index, dest, true);
+  }
+#endif
 #ifdef DGL_USE_CUDA
   CHECK(dest.IsPinned()) << "Destination array must be in pinned memory.";
   CHECK_EQ(index->ctx.device_type, kDGLCUDA) << "Index must be on the GPU.";
@@ -54,6 +69,12 @@ void IndexScatterGPUToCPU(NDArray dest, IdArray index, NDArray source) {
   LOG(FATAL) << "IndexScatterGPUToCPU requires CUDA.";
 #endif
 }
+
+DGL_REGISTER_GLOBAL("ndarray.uvm._CAPI_DGLIsPinned")
+    .set_body([](DGLArgs args, DGLRetValue* rv) {
+      NDArray tensor = args[0];
+      *rv = tensor.IsPinned();
+    });
 
 DGL_REGISTER_GLOBAL("ndarray.uvm._CAPI_DGLIndexSelectCPUFromGPU")
     .set_body([](DGLArgs args, DGLRetValue* rv) {

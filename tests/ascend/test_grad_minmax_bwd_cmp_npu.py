@@ -648,65 +648,45 @@ class TestL2Exceptions:
             except Exception:
                 raise
 
-    def test_L2_01_bwd_feat_float16(self):
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+    def test_bwd_feature_types(self, dtype):
         device = _npu_device()
-        feat = torch.randn(16, 4, dtype=torch.float16, device=device)
-        arg = torch.randint(0, 4, (16, 4), dtype=torch.int32, device=device)
-        self._expect_fatal(lambda: _bwd_segment_cmp(feat, arg, 4), "L2-01")
+        feat = torch.arange(64, dtype=dtype).reshape(16, 4)
+        arg = torch.arange(15, -1, -1, dtype=torch.int32)[:, None].repeat(1, 4)
+        out = _bwd_segment_cmp(feat.to(device), arg.to(device), 16)
+        torch.testing.assert_close(out.cpu(), feat.flip(0), atol=0, rtol=0)
 
-    def test_L2_02_bwd_feat_bfloat16(self):
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+    @pytest.mark.parametrize("idtype", [torch.int32, torch.int64])
+    def test_copy_lhs_accumulates_across_relations(self, dtype, idtype):
         device = _npu_device()
-        feat = torch.randn(16, 4, dtype=torch.bfloat16, device=device)
-        arg = torch.randint(0, 4, (16, 4), dtype=torch.int32, device=device)
-        self._expect_fatal(lambda: _bwd_segment_cmp(feat, arg, 4), "L2-02")
+        gidx = _build_hetero_gidx([(0, 1), (0, 2), (0, 1)])
+        large = 4096.0 if dtype != torch.float64 else float(2 ** 42)
+        inputs = [torch.empty(0, 1, dtype=dtype),
+                  torch.tensor([[large], [1.]], dtype=dtype),
+                  torch.tensor([[-large]], dtype=dtype)]
+        features = [x.to(device) for x in inputs]
+        winners = [torch.zeros(x.shape, dtype=idtype, device=device) for x in inputs]
+        out = _update_grad_minmax_hetero(
+            gidx, "copy_lhs", features, winners, winners,
+            [torch.empty(1), None, None],
+        )
+        torch.testing.assert_close(out[0].cpu(), torch.ones(1, 1, dtype=dtype),
+                                   rtol=0, atol=0)
 
-    def test_L2_03_bwd_feat_double(self):
-        device = _npu_device()
-        feat = torch.randn(16, 4, dtype=torch.float64, device=device)
-        arg = torch.randint(0, 4, (16, 4), dtype=torch.int32, device=device)
-        self._expect_fatal(lambda: _bwd_segment_cmp(feat, arg, 4), "L2-03")
-
-    def test_L2_04_hetero_feat_float16(self):
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+    def test_hetero_feature_types(self, dtype):
         device = _npu_device()
         gidx = _build_hetero_gidx([(0, 0)])
-        feat = torch.randn(16, 4, dtype=torch.float16, device=device)
-        idx = torch.randint(0, 4, (16, 4), dtype=torch.int32, device=device)
-        idx_etype = torch.zeros(16, 4, dtype=torch.int32, device=device)
-        dX = [torch.zeros(4, dtype=torch.float32)]
-        self._expect_fatal(
-            lambda: _update_grad_minmax_hetero(
-                gidx, "copy_rhs", [feat], [idx], [idx_etype], dX
-            ),
-            "L2-04",
+        feat = torch.arange(64, dtype=dtype).reshape(16, 4)
+        idx = torch.tensor([0, 1, 0, 1], dtype=torch.int64).repeat(16, 1)
+        types = torch.zeros_like(idx)
+        out, = _update_grad_minmax_hetero(
+            gidx, "copy_rhs", [feat.to(device)], [idx.to(device)],
+            [types.to(device)], [torch.empty(2)],
         )
-
-    def test_L2_05_hetero_feat_bfloat16(self):
-        device = _npu_device()
-        gidx = _build_hetero_gidx([(0, 0)])
-        feat = torch.randn(16, 4, dtype=torch.bfloat16, device=device)
-        idx = torch.randint(0, 4, (16, 4), dtype=torch.int32, device=device)
-        idx_etype = torch.zeros(16, 4, dtype=torch.int32, device=device)
-        dX = [torch.zeros(4, dtype=torch.float32)]
-        self._expect_fatal(
-            lambda: _update_grad_minmax_hetero(
-                gidx, "copy_rhs", [feat], [idx], [idx_etype], dX
-            ),
-            "L2-05",
-        )
-
-    def test_L2_06_hetero_feat_double(self):
-        device = _npu_device()
-        gidx = _build_hetero_gidx([(0, 0)])
-        feat = torch.randn(16, 4, dtype=torch.float64, device=device)
-        idx = torch.randint(0, 4, (16, 4), dtype=torch.int32, device=device)
-        idx_etype = torch.zeros(16, 4, dtype=torch.int32, device=device)
-        dX = [torch.zeros(4, dtype=torch.float32)]
-        self._expect_fatal(
-            lambda: _update_grad_minmax_hetero(
-                gidx, "copy_rhs", [feat], [idx], [idx_etype], dX
-            ),
-            "L2-06",
-        )
+        reference = torch.zeros(2, 4, dtype=torch.float64).scatter_add_(0, idx, feat.double())
+        torch.testing.assert_close(out.cpu(), reference.to(dtype), atol=0, rtol=0)
 
     def test_L2_07_bwd_ctx_mismatch(self):
         device = _npu_device()
@@ -715,41 +695,17 @@ class TestL2Exceptions:
         with pytest.raises(Exception):
             _bwd_segment_cmp(feat, arg, 4)
 
-    @pytest.mark.xfail(
-        raises=(RuntimeError, SystemExit, Exception),
-        reason=(
-            "已知缺陷：DGL Python 绑定层 zerocopy_to_dgl_ndarray 的 use-after-free——"
-            "非连续输入触发内部 .contiguous() 产生临时张量，该临时张量在调用返回后被"
-            "回收，而 NDArray 仍持有指向其存储的悬挂指针，导致后续访问非法内存。"
-            "根因位于绑定层，非本算子缺陷。"
-            "待绑定层修复后移除本 xfail 标记。"
-        ),
-        strict=False,
-    )
     def test_L2_08_bwd_non_contiguous(self):
-        # 根因：DGL Python 绑定层 zerocopy_to_dgl_ndarray use-after-free。
-        # 非连续输入经绑定层 ``.contiguous()`` 规整后，临时张量被回收，
-        # NDArray 持悬挂指针，访问非法内存。属绑定层缺陷，非本算子问题。
-        #
-        # 历史背景：Python 绑定 zerocopy_to_dgl_ndarray 内部调用 ``.contiguous()``，
-        # 非连续输入在到达 C++ 前已被规整为连续，``CheckContiguous`` 永不触发。
-        # 本用例原验证非连续输入被正确处理（结果与连续输入一致），
-        # 现因上述绑定层 use-after-free 标记为 xfail。
         device = _npu_device()
         feat_full = torch.randn(32, 8, dtype=torch.float32, device=device)
         feat_nc = feat_full[::2, ::2]  # 非连续 (16, 4)
         assert not feat_nc.is_contiguous()
-        feat_c = feat_nc.contiguous()
         # 无写冲突 arg：每列 arg[r,c] = r（直写即拷贝），避免 last-write-wins
         # 不确定性干扰非连续路径的正确性验证
         arg = torch.arange(16, dtype=torch.int32, device=device).view(16, 1).expand(16, 4)
         out_nc = _bwd_segment_cmp(feat_nc, arg, 16)
         _sync(device)
-        out_c = _bwd_segment_cmp(feat_c, arg, 16)
-        _sync(device)
-        assert_mixed_tolerance(
-            out_nc.detach().cpu(), out_c.detach().cpu(), case_id="L2-08"
-        )
+        torch.testing.assert_close(out_nc.cpu(), feat_nc.cpu(), atol=0, rtol=0)
 
     def test_L2_09_hetero_invalid_op(self):
         device = _npu_device()

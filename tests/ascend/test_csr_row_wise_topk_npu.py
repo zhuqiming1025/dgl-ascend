@@ -1,27 +1,8 @@
-"""Test CSRRowWiseTopk on Ascend NPU.
+"""Compare Ascend row-wise top-k to CPU through dgl.sampling.select_topk.
 
-Verifies the native AscendC topk kernel against the CPU reference via
-``dgl.sampling.select_topk``. Topk is deterministic (no RNG), so the oracle
-is stronger than sampling's: float32 weights are compared by exact edge set
-against CPU. Non-f32 dtypes go through host-side min-offset normalization
-(ADR-0011); adversarial near-ULP cases assert *bounded* divergence instead of
-exact equality (ADR-0012).
-
-Assertion layers:
-  (a) structural  — outputs are real neighbors, per-row count == min(k, deg)
-  (b) exact       — f32 weights: edge set equals CPU exactly
-  (c) degenerate  — k >= degree or k == -1: full edge set equality, all dtypes
-  (d) tie-tolerant — f64 / large-range int: weight-value set exact + edge set
-                     may differ only within ULP-bounded pairs
-  (e) defensive   — invalid rows / empty / NaN / degree-0 rows do not crash
-  (f) NPU path    — non-degenerate input produces edges with the graph on NPU
-
-DGL's ``select_topk`` samples in-edges by default (``edge_dir='in'``), which
-takes the CSC view; ``edge_dir='out'`` takes CSR. Both paths dispatch to the
-same CSRRowWiseTopk kernel.
+The tests use both edge directions, original edge IDs, all four weight types,
+and selections that exceed the per-core unified buffer.
 """
-import struct
-
 import pytest
 import torch
 import dgl
@@ -84,20 +65,6 @@ def _edge_set(g):
     """Sorted (u, v) pairs of a graph's edges, as a list of tuples."""
     u, v = _uv(g)
     return sorted(zip(u.tolist(), v.tolist()))
-
-
-def _row_weight_set(g, weight_name="w"):
-    """Per-row sorted weight values of the graph's edges, keyed by v (in-edge
-    row id for the default edge_dir='in'). Used by layer-(d): the multiset of
-    selected weights must be exact even when the edge set may swap ULP-equal
-    candidates."""
-    gc = g.cpu() if g.device != torch.device("cpu") else g
-    u, v = gc.edges(order="srcdst")
-    w = gc.edata[weight_name]
-    rows = {}
-    for uu, vv, ww in zip(u.tolist(), v.tolist(), w.tolist()):
-        rows.setdefault(vv, []).append(ww)
-    return {vv: sorted(ws) for vv, ws in rows.items()}
 
 
 def _select_topk(g, nodes, k, ascending=False, edge_dir="in"):
@@ -203,17 +170,14 @@ def test_k_exceeds_degree_exact(wdtype):
 
 
 # ---------------------------------------------------------------------------
-# (d) Tie-tolerant — normalized dtypes and adversarial near-ULP cases
+# Compare weights at their original precision.
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("wdtype", [torch.float64, torch.int32, torch.int64])
-def test_normalized_dtype_weight_set(wdtype):
-    """Small-range weights in f64/int: after min-offset normalization the
-    values are f32-exact, so the edge set must still equal CPU exactly."""
+def test_weight_types(wdtype):
     device, cpu = _setup()
     if device is None:
         return
-    # Range well below 2^24: normalization makes every value f32-exact.
     w = torch.tensor([7, 3, 12, 1, 9, 5, 15, 2, 8, 11], dtype=wdtype)
     g_npu = _build_graph(5, EDGES_5, device, torch.int64, w)
     g_cpu = _build_graph(5, EDGES_5, cpu, torch.int64, w)
@@ -225,63 +189,24 @@ def test_normalized_dtype_weight_set(wdtype):
 
 
 @pytest.mark.parametrize("wdtype", [torch.float64, torch.int64])
-def test_adversarial_ulp_bounded(wdtype):
-    """Adversarial construction: many weights packed inside one f32 ULP step.
-
-    CPU picks by the exact dtype; NPU (after f32 conversion) collapses the
-    near-equal values into ties. The oracle is *bounded divergence*:
-      - per-row selected weight-value multiset must still be exact, and
-      - any edge-set difference must involve values within ULP/2 of each
-        other (checked indirectly: the CPU weight sets agree).
-    A broken normalization would show up as large, unbounded divergence.
-    """
+@pytest.mark.parametrize("ascending", [False, True])
+def test_close_weights_at_large_base(wdtype, ascending):
     device, cpu = _setup()
     if device is None:
         return
-    torch.manual_seed(7)
-    n, m = 20, 200
-    src = torch.randint(0, n, (m,))
-    dst = torch.randint(0, n, (m,))
-    base = 2 ** 25  # ULP = 2 here
-    if wdtype == torch.int64:
-        w = base + torch.randint(0, 8, (m,))
-    else:
-        w = 0.5 + torch.rand(m) * 1e-9  # below f32 resolution at 0.5
-    g_npu = _build_graph(n, list(zip(src.tolist(), dst.tolist())), device,
-                         torch.int64, w)
-    g_cpu = _build_graph(n, list(zip(src.tolist(), dst.tolist())), cpu,
-                         torch.int64, w)
-    nodes = torch.arange(0, n, dtype=torch.int64, device=device)
-    k = 2
-    sg_npu = _select_topk(g_npu, nodes, k)
-    sg_cpu = _select_topk(g_cpu, nodes.cpu(), k)
-
-    # Layer (a) structural still holds exactly.
-    u, v = _uv(sg_npu)
-    pred = {}
-    uu_c, vv_c = _uv(g_npu)
-    for uu, vv in zip(uu_c.tolist(), vv_c.tolist()):
-        pred.setdefault(vv, set()).add(uu)
-    for uu, vv in zip(u.tolist(), v.tolist()):
-        assert uu in pred.get(vv, set()), f"edge ({uu},{vv}) not a real in-edge"
-
-    # Per-row weight multiset under the SAME f32 lens: the kernel compares
-    # f32-rounded weights (adversarial values collapse into ties), so both
-    # sides must be rounded before comparing or genuine ties look like
-    # divergences.
-    def _f32_round(rows):
-        out = {}
-        for vv, ws in rows.items():
-            out[vv] = sorted(
-                float(w) for w in torch.tensor(ws, dtype=torch.float32))
-        return out
-
-    rows_npu = _f32_round(_row_weight_set(sg_npu))
-    rows_cpu_f32 = _f32_round(_row_weight_set(sg_cpu))
-    assert rows_npu.keys() == rows_cpu_f32.keys()
-    for vv in rows_npu:
-        assert rows_npu[vv] == rows_cpu_f32[vv], \
-            f"row {vv}: weight multiset diverged beyond ULP"
+    # A far-away minimum defeats min-offset normalization. Adjacent weights at
+    # this base require the original mantissa for FP64 and all bits for int64.
+    order = torch.randperm(64, generator=torch.Generator().manual_seed(7))
+    w = ((1 << 60) + order if wdtype == torch.int64
+         else 1.0 + order.double() * (2.0 ** -52))
+    w[0] = -4
+    dst = torch.zeros_like(order)
+    g = dgl.graph((order, dst), num_nodes=64)
+    g.edata["w"] = w
+    nodes = torch.tensor([0], device=device)
+    got = _select_topk(g.to(device).formats("csc"), nodes, 5, ascending)
+    want = _select_topk(g.formats("csc"), nodes.cpu(), 5, ascending)
+    assert torch.equal(got.edata[dgl.EID].cpu(), want.edata[dgl.EID])
 
 
 def test_negative_weights_f32():
@@ -442,37 +367,22 @@ def test_large_graph_structural():
     assert _edge_set(sg_npu) == _edge_set(sg_cpu)
 
 
-def test_hub_row_rejected():
-    """A hub node wider than the kernel's UB window is rejected loudly:
-    the GM scalar-heap fallback is unreliable on the current runtime
-    (stale TBuf scratch reads — the eviction never fires and the row
-    keeps its first `window` edges). Rows up to the window take the
-    verified UB sort path; hub-scale rows are follow-up work."""
+def test_hub_small_selection():
     device, cpu = _setup()
     if device is None:
         return
-    m = 20000
-    src = torch.randint(0, 100, (m,))
-    dst = torch.zeros(m, dtype=torch.int64)  # all edges point at node 0
-    w = torch.rand(m)  # distinct with probability 1
-    edges = list(zip(src.tolist(), dst.tolist()))
-    g_npu = _build_graph(100, edges, device, torch.int64, w)
-    nodes = torch.tensor([0], dtype=torch.int64, device=device)
-    with pytest.raises(Exception):
-        _select_topk(g_npu, nodes, 2)
+    size = 20_000
+    src = torch.arange(size) % 100
+    dst = torch.zeros_like(src)
+    g = dgl.graph((src, dst), num_nodes=100)
+    g.edata["w"] = torch.randperm(size).float()
+    got = _select_topk(g.to(device).formats("csc"), torch.tensor([0], device=device), 2)
+    want = _select_topk(g.formats("csc"), torch.tensor([0]), 2)
+    assert torch.equal(got.edata[dgl.EID].cpu(), want.edata[dgl.EID])
 
 
 def test_negative_zero_and_fltmax_pad_tie():
-    """Regression guards from the P6 review (both behaviors verified
-    correct on device; these cases pin them):
-
-    - -0.0 vs a positive weight competing for top-1: the hardware sort
-      treats -0 numerically (not by raw bit pattern), so the positive
-      weight wins — matching CPU.
-    - a degree-32 row whose weights are all exactly -FLT_MAX (the pad
-      value): the emit never leaks pad slots (all 32 outputs are real
-      neighbors).
-    """
+    """Compare signed zero numerically and retain every edge at the FP32 minimum."""
     device, cpu = _setup()
     if device is None:
         return
@@ -503,17 +413,10 @@ def test_negative_zero_and_fltmax_pad_tie():
         "pad slots must never leak into the output"
 
 @pytest.mark.parametrize("deg", [33, 64, 100, 1000, 2000])
-def test_wide_row_vectorized_sort(deg):
-    """Degrees in (32, window] take the vectorized high-level-Sort path
-    (Sort32 runs merged in-UB); distinct f32 weights give an exact
-    edge-set oracle in both directions. Degrees beyond the verified
-    window (992) are rejected by the launcher — covered by the
-    rejection tests below."""
+def test_row_widths(deg):
     device, cpu = _setup()
     if device is None:
         return
-    if deg > 992:
-        pytest.skip("beyond the verified window; see the rejection tests")
     n = 10
     g = torch.Generator().manual_seed(deg)
     src = torch.randint(0, n, (deg,), generator=g)
@@ -531,31 +434,31 @@ def test_wide_row_vectorized_sort(deg):
 
 
 @pytest.mark.parametrize("k", [10, 3000, 5000, 12000])
-def test_wide_row_k_greater_than_window_rejected(k):
-    """k larger than the kernel's UB window with a row wider still: the
-    GM multi-round path is under repair (stale scratch reads on the
-    current runtime), so the launcher rejects the shape loudly instead
-    of silently returning the first-k edges (PR #42 review context)."""
+@pytest.mark.parametrize("fmt", ["csc", "coo"])
+def test_wide_rows(k, fmt):
     device, cpu = _setup()
     if device is None:
         return
-    deg = 12000
-    src = torch.randint(0, 10, (deg,))
-    dst = torch.zeros(deg, dtype=torch.int64)
-    w = torch.arange(deg, dtype=torch.float32) / deg
-    g = dgl.graph((src, dst), num_nodes=10)
-    g.edata["w"] = w
-    g_npu = g.to(device).formats("csc")
-    nodes = torch.tensor([0], dtype=torch.int64, device=device)
-    with pytest.raises(Exception):
-        _select_topk(g_npu, nodes, k)
+    degree = 12_000
+    size = degree * 2
+    # Interleaved COO rows generate a nontrivial eid map in CSR. Two hubs
+    # exercise simultaneous large heaps, and node 2 is deliberately isolated.
+    src = torch.arange(size) % 11
+    dst = torch.arange(size) % 2
+    g = dgl.graph((src, dst), num_nodes=11)
+    g.edata["w"] = torch.randperm(size, generator=torch.Generator().manual_seed(12))
+    g_cpu = g.formats(fmt)
+    g_npu = g.to(device).formats(fmt)
+    nodes = torch.tensor([1, 2, 0], device=device)
+    for ascending in (False, True):
+        got = _select_topk(g_npu, nodes, k, ascending)
+        want = _select_topk(g_cpu, nodes.cpu(), k, ascending)
+        assert torch.equal(got.edata[dgl.EID].cpu(), want.edata[dgl.EID])
 
 
 @pytest.mark.parametrize("fmt", ["csc", "coo"])
 def test_coo_assembly_and_select_all(fmt):
-    """The COO assembly route (COOToCSR -> CSR topk) matches CPU exactly,
-    and the k=-1 fast path (order-preserving direct emit) matches the CPU
-    edge set on both formats."""
+    """Compare a top-k selection and all neighbors on each input format."""
     device, cpu = _setup()
     if device is None:
         return
@@ -574,12 +477,6 @@ def test_coo_assembly_and_select_all(fmt):
         assert _edge_set(sg_npu) == _edge_set(sg_cpu), f"fmt={fmt} k={k}"
 
 def test_precision_large_scale_statistics():
-    """Large-scale randomized divergence statistics (device validation of
-    the ADR-0011 design analysis, 87x the design-phase Monte Carlo scale):
-    five random weight distributions over a 100k-row graph must produce
-    ZERO edge-set divergence; the adversarial clustered case (weights
-    below f32 resolution at a large base) produces only ULP-bounded
-    divergence."""
     device, cpu = _setup()
     if device is None:
         return
@@ -605,11 +502,8 @@ def test_precision_large_scale_statistics():
         assert _edge_set(sg_npu) == _edge_set(sg_cpu), name
 
 
-def test_precision_clustered_bounded():
-    """Clustered weights (spacing below f32 resolution at a large base)
-    diverge on ~1.6% of edges, and every divergent row's swapped weights
-    sit within one f32 ULP — the bounded-divergence contract, verified
-    on device over 100k rows."""
+def test_precision_clustered():
+    """Equal FP64 weights can choose different edges; selected values must agree."""
     device, cpu = _setup()
     if device is None:
         return
@@ -625,27 +519,7 @@ def test_precision_clustered_bounded():
     sg_npu = _select_topk(g_npu, nodes, k)
     sg_cpu = _select_topk(g.formats("csc"), nodes.cpu(), k)
 
-    rows_npu = _row_weight_set(sg_npu)
-    rows_cpu = _row_weight_set(sg_cpu)
-    ulp = 64.0  # f32 ULP at 1e9
-    for vv, ws_npu in rows_npu.items():
-        ws_cpu = rows_cpu.get(vv)
-        assert ws_cpu is not None
-        if sorted(ws_npu) == sorted(ws_cpu):
-            continue
-        # every NPU weight must be within one ULP of some CPU weight
-        for a in ws_npu:
-            a_f32 = struct.unpack("<f", struct.pack("<f", a))[0]
-            if not any(
-                abs(a_f32 - struct.unpack("<f", struct.pack("<f", b))[0])
-                <= ulp for b in ws_cpu):
-                pytest.fail(f"row {vv}: divergence exceeds one ULP")
-    # Divergence exists (the clustered case produces ties) but stays rare
-    # at the edge level — measured as the edge-set symmetric difference,
-    # the same oracle the exact tests use.
-    set_npu = set(_edge_set(sg_npu))
-    set_cpu = set(_edge_set(sg_cpu))
-    divergent_edges = len(set_npu ^ set_cpu)
-    total_edges = len(set_cpu)
-    assert 0 < divergent_edges < 0.05 * total_edges, (
-        f"unexpected edge divergence rate: {divergent_edges}/{total_edges}")
+    got = sg_npu.edata[dgl.EID].cpu()
+    want = sg_cpu.edata[dgl.EID]
+    assert torch.equal(dst[got], dst[want])
+    assert torch.equal(w[got], w[want])

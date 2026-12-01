@@ -265,7 +265,30 @@ def worker_pull_remainder(rank, world_size, device, kwargs):
 
 # ─── Test suite definition ─────────────────────────────────────────
 
+def worker_exact_ids(rank, world_size, device, kwargs):
+    # Duplicate remote IDs beyond FP64's exact integer range must survive
+    # communication even when the corresponding payload uses half precision.
+    base = ((1 << 53) // world_size + 1) * world_size
+    owner = (rank + 1) % world_size
+    global_id = base + owner
+    idx = torch.tensor([global_id, global_id], dtype=torch.int64, device=device)
+    part = AscendNDArrayPartitionWrapper(base + world_size, world_size)
+    values = torch.arange(12, device=device).reshape(2, 2, 3).half() + rank
+    received, rows = sparse_all_to_all_push(idx, values, part)
+    assert received.cpu().tolist() == [base + rank] * 2
+    expected = torch.arange(12).reshape(2, 2, 3).half() + (rank - 1) % world_size
+    torch.testing.assert_close(rows.cpu(), expected)
+
+    part = AscendNDArrayPartitionWrapper(world_size, world_size)
+    requests = [world_size - 1, 0, 0] if rank == 0 else []
+    indices = torch.tensor(requests, dtype=torch.int64, device=device)
+    shard = torch.full((1, 2, 3), rank, dtype=torch.float32, device=device)
+    rows = sparse_all_to_all_pull(indices, shard, part)
+    assert rows.cpu().flatten().tolist() == [k for k in requests for _ in range(6)]
+
+
 TEST_SUITE = [
+    ("exact_ids", worker_exact_ids, {}),
     ("push_range", worker_push_range, {"num_nodes": 100, "num_cols": 50, "nnz": 200, "dtype": torch.int64, "seed": 42}),
     ("push_range_int32", worker_push_range, {"num_nodes": 80, "num_cols": 40, "nnz": 150, "dtype": torch.int32, "seed": 137}),
     ("push_remainder", worker_push_remainder, {"num_nodes": 100, "num_cols": 50, "nnz": 200, "dtype": torch.int64, "seed": 73}),

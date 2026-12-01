@@ -19,15 +19,15 @@ class NodeEmbedding:  # NodeEmbedding
     The class is optimized for training large-scale node embeddings. It updates the embedding in
     a sparse way and can scale to graphs with millions of nodes. It also supports partitioning
     to multiple GPUs (on a single machine) for more acceleration. It does not support partitioning
-    across machines.
+    across machines on CUDA. Sharded Ascend embeddings communicate through the
+    initialized HCCL process group, including across hosts.
 
     Currently, DGL provides two optimizers that work with this NodeEmbedding
     class: ``SparseAdagrad`` and ``SparseAdam``.
 
-    The implementation is based on torch.distributed package. It depends on the pytorch
-    default distributed process group to collect multi-process information and uses
-    ``torch.distributed.TCPStore`` to share meta-data information across multiple gpu processes.
-    It use the local address of '127.0.0.1:12346' to initialize the TCPStore.
+    The Ascend implementation uses the default PyTorch process group's
+    rendezvous store. The CPU and CUDA implementations use a local
+    ``torch.distributed.TCPStore`` on port 12346.
 
     NOTE: The support of NodeEmbedding is experimental.
 
@@ -99,7 +99,14 @@ class NodeEmbedding:  # NodeEmbedding
         host_name = "127.0.0.1"
         port = 12346
 
-        if rank >= 0:
+        npu_embedding = th.device(device).type == "npu"
+        if rank >= 0 and npu_embedding:
+            # Use the rendezvous of this job. A loopback TCPStore is local to
+            # one host and a fixed port also collides with concurrent jobs.
+            self._store = th.distributed.PrefixStore(
+                "dgl/node_embedding/", th.distributed.distributed_c10d._get_default_store()
+            )
+        elif rank >= 0:
             # for multi-gpu training, setup a TCPStore for
             # embeding status synchronization across GPU processes
             if _STORE is None:
@@ -136,8 +143,7 @@ class NodeEmbedding:  # NodeEmbedding
 
             if not self._partition:
                 # for communication we need a partition
-                backend = th.distributed.get_backend() if th.distributed.is_initialized() else ""
-                if backend == "hccl":
+                if npu_embedding:
                     self._partition = AscendNDArrayPartitionWrapper(
                         num_embeddings,
                         self._world_size if self._world_size > 0 else 1,
@@ -154,13 +160,14 @@ class NodeEmbedding:  # NodeEmbedding
             local_size = self._partition.local_size(max(self._rank, 0))
 
             # TODO(dlasalle): support 16-bit/half embeddings
-            emb = th.empty(
+            allocate = th.zeros if init_func is None else th.empty
+            emb = allocate(
                 [local_size, embedding_dim],
                 dtype=th.float32,
                 requires_grad=False,
                 device=device,
             )
-            if init_func:
+            if init_func is not None:
                 emb = init_func(emb)
             self._tensor = emb
 
@@ -187,12 +194,11 @@ class NodeEmbedding:  # NodeEmbedding
             # is present gracefully, a.k.a. self._world_size == 1 or
             # 0 (when th.distributed.is_initialized() is false).
             # Use hccl for Ascend devices, nccl for NVIDIA devices
-            backend = th.distributed.get_backend() if th.distributed.is_initialized() else ""
-            if backend == "hccl":
+            if self._tensor.device.type == "npu":
                 emb = hccl.sparse_all_to_all_pull(
                     node_ids, self._tensor, self._partition
                 )
-            elif backend == "nccl":
+            else:
                 emb = nccl.sparse_all_to_all_pull(
                     node_ids, self._tensor, self._partition
                 )
@@ -377,6 +383,32 @@ class NodeEmbedding:  # NodeEmbedding
         For now, it's only used in ``all_get_embedding`` and
         ``_all_get_optm_state``.
         """
+        if self._tensor.device.type == "npu":
+            # Each host receives its own CPU checkpoint. Broadcast shard
+            # chunks so the full embedding never has to fit on one NPU.
+            val = th.empty(shape, dtype=tensor.dtype, device="cpu")
+            if val.numel() == 0:
+                return val
+            row_bytes = val[0].numel() * val.element_size()
+            chunk_rows = max(1, (4 * 1024 * 1024) // row_bytes)
+            for owner in range(self._world_size):
+                count = self._partition.local_size(owner)
+                for start in range(0, count, chunk_rows):
+                    stop = min(count, start + chunk_rows)
+                    if self._rank == owner:
+                        chunk = tensor[start:stop].to(self._tensor.device).contiguous()
+                    else:
+                        chunk = th.empty(
+                            (stop - start, *shape[1:]),
+                            dtype=tensor.dtype, device=self._tensor.device,
+                        )
+                    th.distributed.broadcast(chunk, src=owner)
+                    ids = self._partition.map_to_global(
+                        th.arange(start, stop, device=self._tensor.device), owner
+                    )
+                    val.index_copy_(0, ids.cpu().long(), chunk.cpu())
+            return val
+
         # create a shared memory tensor
         if self._rank == 0:
             # root process creates shared memory
@@ -407,8 +439,8 @@ class NodeEmbedding:  # NodeEmbedding
 
     def all_get_embedding(self):
         """Return a copy of the embedding stored in CPU memory. If this is a
-        multi-processing instance, the tensor will be returned in shared
-        memory. If the embedding is currently stored on multiple GPUs, all
+        multi-processing instance, each Ascend rank receives a CPU tensor.
+        CPU and CUDA workers on a single host use shared memory. All
         processes must call this method in the same order.
 
         NOTE: This method must be called by all processes sharing the
@@ -435,8 +467,8 @@ class NodeEmbedding:  # NodeEmbedding
 
     def _all_get_optm_state(self):
         """Return a copy of the whole optimizer states stored in CPU memory.
-        If this is a multi-processing instance, the states will be returned in
-        shared memory. If the embedding is currently stored on multiple GPUs,
+        In multi-processing training, each Ascend rank receives CPU tensors.
+        CPU and CUDA workers on a single host use shared memory. On multiple devices,
         all processes must call this method in the same order.
 
         NOTE: This method must be called by all processes sharing the

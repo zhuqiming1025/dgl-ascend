@@ -246,6 +246,25 @@ class TestStreamSync:
         diff = (g.ndata["h"].cpu() - g_cpu.ndata["h"]).abs().max().item()
         assert diff < 1e-4
 
+    @pytest.mark.parametrize("device", ["cpu", dev])
+    @pytest.mark.parametrize("fmt", ["coo", "csc"])
+    def test_udf_mailbox_preserves_destination_and_eid_order(self, device, fmt):
+        # Interleave EIDs for nonconsecutive nodes with identical in-degrees.
+        dst = [6, 2, 0, 2, 6, 0, 6, 2, 0, 5]
+        g = dgl.graph(([1] * len(dst), dst), num_nodes=8).formats(fmt).to(device)
+        g.edata["eid"] = torch.arange(len(dst), device=device)
+        def weighted_eids(batch):
+            mailbox = batch.mailbox["m"]
+            weight = torch.arange(1, mailbox.shape[1] + 1, device=device)
+            return {"ordered": (mailbox * weight).sum(1)}
+
+        g.update_all(fn.copy_e("eid", "m"), weighted_eids)
+        expected = torch.zeros(8, dtype=torch.int64)
+        for v in set(dst):
+            ids = [i for i, d in enumerate(dst) if d == v]
+            expected[v] = sum((j + 1) * eid for j, eid in enumerate(ids))
+        torch.testing.assert_close(g.ndata["ordered"].cpu(), expected)
+
     def test_udf_reduce_backward(self):
         """UDF reduce forward + backward."""
         g = make_graph(idtype=torch.int64)

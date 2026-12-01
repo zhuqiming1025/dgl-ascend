@@ -1,6 +1,7 @@
 #ifdef DGL_USE_ASCEND
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
+#include "sparse_launch.h"
 #define ASCEND_CALL(func)                                   \
   {                                                         \
     aclError e = (func);                                    \
@@ -37,8 +38,8 @@ namespace impl {
 
 template <DGLDeviceType XPU, typename IdType>
 int64_t CSRGetRowNNZ(CSRMatrix csr, int64_t row) {
-  if (row >= csr.num_rows) return 0;
-  const IdType* indptr_data = static_cast<IdType*>(csr.indptr->data);
+  if (row < 0 || row >= csr.num_rows) return 0;
+  const IdType* indptr_data = static_cast<IdType*>(ascend::SparsePointer(csr.indptr));
   IdType start = 0, end = 0;
   auto device = runtime::DeviceAPI::Get(csr.indptr->ctx);
   device->CopyDataFromTo(
@@ -68,8 +69,7 @@ NDArray CSRGetRowNNZ(CSRMatrix csr, NDArray rows) {
 
   auto stream = dgl::runtime::getCurrentAscendStream();
 
-  uint32_t n = static_cast<uint32_t>(len);
-  uint32_t orig_rows = static_cast<uint32_t>(csr.num_rows);
+  const int64_t n = len;
   // Multi-core: the kernel reads through typed __gm__ pointers and
   // flushes degrees via MTE copies — per-word GM writes from non-zero
   // blocks are silently dropped on this stack, which is what killed the
@@ -85,7 +85,7 @@ NDArray CSRGetRowNNZ(CSRMatrix csr, NDArray rows) {
     }
   }
   if (block_dim > n) block_dim = n;
-  uint32_t tiling_data[2] = {n, orig_rows};
+  const int64_t tiling_data[2] = {n, csr.num_rows};
   void* tiling_dev = nullptr;
   ASCEND_CALL(
       aclrtMalloc(&tiling_dev, sizeof(tiling_data), ACL_MEM_MALLOC_HUGE_FIRST));
@@ -95,11 +95,13 @@ NDArray CSRGetRowNNZ(CSRMatrix csr, NDArray rows) {
 
   if (std::is_same<IdType, int32_t>::value) {
     aclError err = aclrtlaunch_csr_get_row_nnz_int32(
-        block_dim, stream, csr.indptr->data, rows->data, rst->data, tiling_dev);
+        block_dim, stream, ascend::SparsePointer(csr.indptr),
+        ascend::SparsePointer(rows), rst->data, tiling_dev);
     CHECK(err == ACL_SUCCESS) << "csr_get_row_nnz_int32 launch failed: " << err;
   } else {
     aclError err = aclrtlaunch_csr_get_row_nnz_int64(
-        block_dim, stream, csr.indptr->data, rows->data, rst->data, tiling_dev);
+        block_dim, stream, ascend::SparsePointer(csr.indptr),
+        ascend::SparsePointer(rows), rst->data, tiling_dev);
     CHECK(err == ACL_SUCCESS) << "csr_get_row_nnz_int64 launch failed: " << err;
   }
 

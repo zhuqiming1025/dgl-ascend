@@ -105,10 +105,11 @@ struct SpmmUnifiedMaxMinTilingData {
 // ============================================================================
 struct SpmmUnifiedAivTilingData {
     uint32_t numDstRows;
-    uint32_t numSrcRows;
+    uint32_t numFeatureRows;  // Number of feature rows (source nodes or edges).
     uint32_t featureDim;
     uint32_t nonZeroCount;
     uint32_t batchCount;
     uint32_t dtype;
-    uint32_t isCopyRhs;  // 0=copy_lhs (gather feature[indices[e]]), 1=copy_rhs (sequential read feature[e])
+    uint32_t sequentialEdges;  // 1 for sequential edge features, 0 for gathered rows.
+    uint32_t indexBits;
 };

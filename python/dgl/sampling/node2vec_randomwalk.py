@@ -25,13 +25,13 @@ def node2vec_random_walk(
     Parameters
     ----------
     g : DGLGraph
-        The graph.  Must be on CPU.
+        The graph on CPU or Ascend NPU.
 
         Note that node2vec only support homogeneous graph.
     nodes : Tensor
         Node ID tensor from which the random walk traces starts.
 
-        The tensor must be on CPU, and must have the same dtype as the ID type
+        The tensor must be on the graph device and have the same dtype as the ID type
         of the graph.
     p: float
         Likelihood of immediately revisiting a node in the walk.
@@ -80,7 +80,7 @@ def node2vec_random_walk(
              [3, 0, 1, 3],
              [0, 1, 3, 0]]))
     """
-    assert g.device == F.cpu(), "Graph must be on CPU."
+    assert F.device_type(g.device) in ("cpu", "npu"), "Graph must be on CPU or NPU."
 
     gidx = g._graph
     nodes = F.to_dgl_nd(utils.prepare_tensor(g, nodes, "nodes"))

@@ -202,6 +202,26 @@ def test_fused_no_replace_structural(idtype):
             f"node {n}: got {cnt.get(n, 0)} expected {min(fanout, d)}"
 
 
+@pytest.mark.parametrize("idtype", [torch.int32, torch.int64])
+def test_fused_replacement_output_spans_tiles(idtype):
+    device, _ = _setup()
+    if device is None:
+        pytest.skip("Ascend NPU required")
+    src = torch.tensor([1, 2, 3], dtype=idtype)
+    dst = torch.tensor([0, 0, 2], dtype=idtype)
+    graph = dgl.graph((src, dst), num_nodes=4).formats("csc").to(device)
+    seeds = torch.tensor([0, 1, 2], dtype=idtype, device=device)
+    fanout = 8193
+    block = _sample_fused(graph, seeds, fanout, replace=True)
+    host_block = block.cpu()
+    local_u, local_v, local_eids = host_block.edges(form="all", order="srcdst")
+    u = host_block.srcdata[dgl.NID][local_u.long()]
+    v = host_block.dstdata[dgl.NID][local_v.long()]
+    eids = host_block.edata[dgl.EID][local_eids.long()].long()
+    assert torch.equal(u, src[eids]) and torch.equal(v, dst[eids])
+    assert torch.bincount(v.long(), minlength=4).tolist() == [fanout, 0, fanout, 0]
+
+
 def test_fused_replace_structural():
     device, cpu = _setup()
     if device is None:
@@ -336,20 +356,21 @@ def test_fused_mapping_dtype_matches_graph():
     assert sg.num_edges() > 0
 
 
-def test_fused_weighted_rejected():
-    """Weighted fused sampling (prob != null) is an explicit, named gap on
-    NPU (D3): must raise a clear error, not produce wrong results."""
-    device, cpu = _setup()
+def test_fused_weighted_preserves_positive_edges():
+    device, _ = _setup()
     if device is None:
-        return
+        pytest.skip("Ascend device required")
     g = _build_graph(5, EDGES_5, device)
-    g.edata["p"] = torch.rand(g.num_edges(), dtype=torch.float32,
-                              device=device)
-    nodes = torch.tensor([0, 1], dtype=torch.int64, device=device)
-    with pytest.raises(Exception):
-        dgl.sampling.sample_neighbors_fused(
-            g, nodes, 2, prob="p", edge_dir="in", replace=False,
-            copy_ndata=False, copy_edata=False)
+    # Only EIDs 5 (2 -> 0) and 9 (4 -> 1) may be sampled.
+    prob = torch.zeros(len(EDGES_5))
+    prob[[5, 9]] = 1
+    g.edata["p"] = prob.to(device)
+    nodes = torch.tensor([1, 0, 2], dtype=torch.int64, device=device)
+    block = dgl.sampling.sample_neighbors_fused(
+        g, nodes, -1, prob="p", edge_dir="in", replace=False)
+    assert sorted(block.edata[dgl.EID].cpu().tolist()) == [5, 9]
+    u, v = _uv_original(block)
+    assert sorted(zip(u.tolist(), v.tolist())) == [(2, 0), (4, 1)]
 
 
 # ---------------------------------------------------------------------------
@@ -604,21 +625,23 @@ def test_fused_segmented_two_hub_rows():
     assert sg.num_edges() == 60, f"two hubs: {sg.num_edges()}"
 
 
-def test_fused_fanout_beyond_window_rejected():
-    """With-replace fanout beyond the UB window overflows kernel scratch;
-    the host rejects it explicitly (review R2)."""
-    device, cpu = _setup()
+@pytest.mark.parametrize("replace", [False, True])
+def test_fused_fanout_beyond_window(replace):
+    device, _ = _setup()
     if device is None:
         return
-    n = 4100
+    n = 16000
     src = torch.arange(n, dtype=torch.int64)
-    dst = torch.zeros(n, dtype=torch.int64)
-    g = dgl.graph((src, dst), num_nodes=n)
-    g_npu = g.to(device).formats("csc")
+    graph = dgl.graph((src, torch.zeros_like(src)), num_nodes=n).to(device).formats("csc")
+    fanout = 70000 if replace else 13000
     nodes = torch.tensor([0], dtype=torch.int64, device=device)
-    with pytest.raises(Exception):
-        dgl.sampling.sample_neighbors_fused(
-            g_npu, nodes, 99999, edge_dir="in", replace=True)
+    block = _sample_fused(graph, nodes, fanout, replace=replace)
+    eids = block.edata[dgl.EID].cpu()
+    assert eids.numel() == fanout
+    assert eids.min() >= 0 and eids.max() < n
+    assert block.srcdata[dgl.NID].cpu()[block.edges()[0].cpu()].equal(eids)
+    if not replace:
+        assert eids.unique().numel() == fanout
 
 
 # ---------------------------------------------------------------------------

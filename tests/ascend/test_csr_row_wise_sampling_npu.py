@@ -327,9 +327,8 @@ def test_weighted_statistical():
     assert hit0 > trials * 0.9, hit0
 
 
-def test_weighted_float64_prob_cast():
-    """float64 probability is cast to float32 internally and still works
-    (select-all must match the CPU float64 reference)."""
+def test_weighted_float64_prob():
+    """Positive FP64 weights match the CPU select-all reference."""
     device, cpu = _setup()
     if device is None:
         return
@@ -368,3 +367,66 @@ def test_large_graph_uniform():
     for uu, vv in zip(u.cpu().tolist(), v.cpu().tolist()):
         assert uu in pred[vv]
     assert sg.num_edges() <= n * 5
+
+
+@pytest.mark.parametrize("idtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.int8, torch.uint8, torch.bool])
+def test_weighted_dtypes_eids_and_frequencies(idtype, dtype):
+    device, _ = _setup()
+    if device is None:
+        pytest.skip("requires an Ascend NPU")
+    # CSR/CSC order differs from input EID order, and two edges are parallel.
+    edges = [(0, 2), (3, 1), (0, 2), (2, 1), (4, 2), (1, 2)]
+    g = _build_graph(5, edges, device, idtype)
+    if dtype == torch.float64:
+        tiny = float.fromhex("0x0.0000000000001p-1022")
+        values = [tiny, 1e308, 4 * tiny, 1e308, 0, 0]
+    else:
+        values = [1, 1, 4, 1, 0, 0]
+    g.edata["w"] = torch.tensor(values, dtype=dtype).to(device)
+    nodes = torch.tensor([2, 1, 3], dtype=idtype, device=device)
+    sampled = dgl.sampling.sample_neighbors(g, nodes, -1, prob="w")
+    assert sorted(sampled.edata[dgl.EID].cpu().tolist()) == [0, 1, 2, 3]
+    sampled = dgl.sampling.sample_neighbors(g, nodes, 2, prob="w")
+    assert sorted(sampled.edata[dgl.EID].cpu().tolist()) == [0, 1, 2, 3]
+    dgl.seed(73)
+    sampled = dgl.sampling.sample_neighbors(g, nodes, 1500, prob="w", replace=True)
+    ids = sampled.edata[dgl.EID].cpu()
+    assert set(ids.tolist()) == {0, 1, 2, 3}
+    fraction = (ids == 2).sum().item() / 1500
+    assert abs(fraction - (0.5 if dtype == torch.bool else 0.8)) < 0.07
+    assert abs((ids == 1).sum().item() / 1500 - 0.5) < 0.07
+    if dtype == torch.float64:
+        # Removing the dominant edge must restore the mass of tiny siblings.
+        g.edata["w"] = torch.tensor([1e308, 0, 0, 0, tiny, 2*tiny],
+                                    dtype=dtype).to(device)
+        sampled = dgl.sampling.sample_neighbors(g, nodes, 3, prob="w")
+        assert sorted(sampled.edata[dgl.EID].cpu().tolist()) == [0, 4, 5]
+
+
+def test_weighted_multicore_rows_and_seed():
+    device, _ = _setup()
+    if device is None:
+        pytest.skip("requires an Ascend NPU")
+    # Each core reuses its tree across rows of different sizes, including
+    # empty rows and rows with fewer positive edges than the fanout.
+    edges = [(r, c) for r in range(113) for c in range((r % 9) * 4)]
+    perm = torch.randperm(len(edges), generator=torch.Generator().manual_seed(47))
+    src, dst = torch.tensor(edges, dtype=torch.int64)[perm].T.contiguous()
+    g = dgl.graph((src, dst), num_nodes=113).formats("csr").to(device)
+    g.edata["w"] = (dst % 3).to(torch.float64).to(device)
+    nodes = torch.arange(113, dtype=torch.int64, device=device)
+    samples = []
+    for _ in range(2):
+        dgl.seed(81)
+        sample = dgl.sampling.sample_neighbors(g, nodes, 5, edge_dir="out", prob="w")
+        eids = sample.edata[dgl.EID].cpu()
+        u, v = sample.edges()
+        assert torch.equal(src[eids], u.cpu())
+        assert torch.equal(dst[eids], v.cpu())
+        assert (dst[eids] % 3).all()
+        assert len(set(eids.tolist())) == len(eids)
+        eligible = torch.bincount(src[dst % 3 != 0], minlength=113).clamp(max=5)
+        assert torch.equal(torch.bincount(u.cpu(), minlength=113), eligible)
+        samples.append(eids)
+    assert torch.equal(*samples)

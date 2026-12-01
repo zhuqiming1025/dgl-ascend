@@ -2,6 +2,7 @@
 // BFSNodesFrontiers / BFSEdgesFrontiers 共享 kernel 核心（模板 <T, IS_EDGE>）
 // =============================================================================
 
+#include "adjacency_scan.h"
 #include <cstdint>
 #include "kernel_operator.h"
 #include "kernel_operator_cache_intf.h"
@@ -387,9 +388,8 @@ private:
     {
         (void)ubResident;
         // prologue 校验：indptr 非降 + 末值=nnz（单核全查）
-        for (int64_t i = 0; i < N_; ++i) {
-            if (RdIp(i) > RdIp(i + 1)) { SetErr(1); break; }
-        }
+        if (!dgl_ascend::Nondecreasing(ipGm_, 0, N_, lineIdxLoc_.template ReinterpretCast<uint8_t>()))
+            SetErr(1);
         if (N_ > 0 && RdIp(N_) != (T)NNZ_) SetErr(2);
         // visTag 清零
         if (key_ == 0) {
@@ -398,10 +398,6 @@ private:
                 AscendC::Duplicate(k0VisLoc_[i], (int32_t)0, cnt);
                 AscendC::PipeBarrier<PIPE_V>();
             }
-        } else {
-            // Key1：visTag 标量清零（标量自写自读为 s4 实证可靠模式；
-            // MTE 写→标量读即使 ENTIRE dcci 仍实测不可靠，性能留 CP4 优化）
-            for (int64_t i = 0; i < N_; ++i) visGm_.SetValue(i, 0);
         }
         // 源层
         for (int64_t i = 0; i < S_; ++i) {
@@ -508,18 +504,9 @@ private:
         // 注：syncGm 屏障计数器由 plugin 侧 host 整块预清零（穿刺②：kernel 序言标量清零对屏障 MTE 读不可见）；
         //     errflag 本核槽的自净已在 Process() 入口统一完成（Key0/Key1/Key2 共用），此处不再重复。
         {
-            // visTag 域内清零（MTE 32B 扇区写，域界 8-int32 对齐 → 整扇区单写者）
-            AscendC::Duplicate(alignLoc_, (int32_t)0, (int32_t)8);
-            AscendC::PipeBarrier<PIPE_V>();
-            for (int64_t off = domLo_; off < domHi_; off += 8) {
-                Ub2Gm<int32_t>(visGm_, off, alignLoc_, 32);
-            }
-        }
-        {
             int64_t lo = BsPartLo(blk_, N_, C_), hi = BsPartHi(blk_, N_, C_);
-            for (int64_t i = lo; i < hi; ++i) {
-                if (ipGm_.GetValue(i) > ipGm_.GetValue(i + 1)) { SetErr(1); break; }
-            }
+            if (!dgl_ascend::Nondecreasing(ipGm_, lo, hi, lineIdxLoc_.template ReinterpretCast<uint8_t>()))
+                SetErr(1);
             if (blk_ + 1 == C_ && N_ > 0 && ipGm_.GetValue(N_) != (T)NNZ_) SetErr(2);
         }
         Barrier();  // B_init

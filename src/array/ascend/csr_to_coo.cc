@@ -1,6 +1,7 @@
 #ifdef DGL_USE_ASCEND
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
+#include "sparse_launch.h"
 #define ASCEND_CALL(func)                                                \
   {                                                                      \
     aclError e = (func);                                                 \
@@ -51,8 +52,7 @@ COOMatrix CSRToCOO(CSRMatrix csr) {
   ASCEND_CALL(aclrtSetDevice(ctx.device_id));
   auto stream = dgl::runtime::getCurrentAscendStream();
 
-  const uint32_t num_rows =
-      static_cast<uint32_t>(csr.indptr->shape[0] - 1);
+  const int64_t num_rows = csr.num_rows;
   if (num_rows == 0) {
     return COOMatrix(csr.num_rows, csr.num_cols, ret_row, csr.indices,
                      csr.data, true, csr.sorted);
@@ -72,7 +72,7 @@ COOMatrix CSRToCOO(CSRMatrix csr) {
   }
   if (block_dim > num_rows) block_dim = num_rows;
 
-  uint32_t tiling_data[2] = {num_rows, static_cast<uint32_t>(nnz)};
+  const int64_t tiling_data[] = {num_rows};
   void* tiling_dev = nullptr;
   ASCEND_CALL(aclrtMalloc(&tiling_dev, sizeof(tiling_data),
                           ACL_MEM_MALLOC_HUGE_FIRST));
@@ -81,11 +81,11 @@ COOMatrix CSRToCOO(CSRMatrix csr) {
 
   if (std::is_same<IdType, int32_t>::value) {
     aclError err = aclrtlaunch_csr_to_coo_int32(
-        block_dim, stream, csr.indptr->data, ret_row->data, tiling_dev);
+        block_dim, stream, ascend::SparsePointer(csr.indptr), ret_row->data, tiling_dev);
     CHECK(err == ACL_SUCCESS) << "csr_to_coo_int32 launch failed: " << err;
   } else {
     aclError err = aclrtlaunch_csr_to_coo_int64(
-        block_dim, stream, csr.indptr->data, ret_row->data, tiling_dev);
+        block_dim, stream, ascend::SparsePointer(csr.indptr), ret_row->data, tiling_dev);
     CHECK(err == ACL_SUCCESS) << "csr_to_coo_int64 launch failed: " << err;
   }
 

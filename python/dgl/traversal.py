@@ -148,6 +148,25 @@ def bfs_edges_generator(graph, source, reverse=False):
     return edge_frontiers
 
 
+def _traversal_graph(graph):
+    if F.device_type(graph.device) == "npu":
+        return graph._graph
+    return graph._graph.copy_to(utils.to_dgl_context(F.cpu()))
+
+
+def _dfs_source(graph, source):
+    index = utils.toindex(source, dtype=graph._idtype_str)
+    if F.device_type(graph.device) == "npu":
+        return F.to_dgl_nd(index.tousertensor(ctx=graph.device))
+    return index.todgltensor()
+
+
+def _split_frontiers(values, sections):
+    if F.device_type(F.context(values)) == "npu":
+        return F.split(values.clone(), tuple(sections), dim=0)
+    return F.split(values, sections, dim=0)
+
+
 def topological_nodes_generator(graph, reverse=False):
     """Node frontiers generator using topological traversal.
 
@@ -182,13 +201,12 @@ def topological_nodes_generator(graph, reverse=False):
     assert (
         len(graph.canonical_etypes) == 1
     ), "topological_nodes_generator only support homogeneous graph"
-    # Workaround before support for GPU graph
-    gidx = graph._graph.copy_to(utils.to_dgl_context(F.cpu()))
+    gidx = _traversal_graph(graph)
     ret = _CAPI_DGLTopologicalNodes_v2(gidx, reverse)
     all_nodes = utils.toindex(ret(0), dtype=graph._idtype_str).tousertensor()
     # TODO(minjie): how to support directly creating python list
     sections = utils.toindex(ret(1)).tonumpy().tolist()
-    return F.split(all_nodes, sections, dim=0)
+    return _split_frontiers(all_nodes, sections)
 
 
 def dfs_edges_generator(graph, source, reverse=False):
@@ -234,14 +252,13 @@ def dfs_edges_generator(graph, source, reverse=False):
     assert (
         len(graph.canonical_etypes) == 1
     ), "dfs_edges_generator only support homogeneous graph"
-    # Workaround before support for GPU graph
-    gidx = graph._graph.copy_to(utils.to_dgl_context(F.cpu()))
-    source = utils.toindex(source, dtype=graph._idtype_str)
-    ret = _CAPI_DGLDFSEdges_v2(gidx, source.todgltensor(), reverse)
+    gidx = _traversal_graph(graph)
+    source = _dfs_source(graph, source)
+    ret = _CAPI_DGLDFSEdges_v2(gidx, source, reverse)
     all_edges = utils.toindex(ret(0), dtype=graph._idtype_str).tousertensor()
     # TODO(minjie): how to support directly creating python list
     sections = utils.toindex(ret(1)).tonumpy().tolist()
-    return F.split(all_edges, sections, dim=0)
+    return _split_frontiers(all_edges, sections)
 
 
 def dfs_labeled_edges_generator(
@@ -314,12 +331,11 @@ def dfs_labeled_edges_generator(
     assert (
         len(graph.canonical_etypes) == 1
     ), "dfs_labeled_edges_generator only support homogeneous graph"
-    # Workaround before support for GPU graph
-    gidx = graph._graph.copy_to(utils.to_dgl_context(F.cpu()))
-    source = utils.toindex(source, dtype=graph._idtype_str)
+    gidx = _traversal_graph(graph)
+    source = _dfs_source(graph, source)
     ret = _CAPI_DGLDFSLabeledEdges_v2(
         gidx,
-        source.todgltensor(),
+        source,
         reverse,
         has_reverse_edge,
         has_nontree_edge,
@@ -331,12 +347,12 @@ def dfs_labeled_edges_generator(
         all_labels = utils.toindex(ret(1)).tousertensor()
         sections = utils.toindex(ret(2)).tonumpy().tolist()
         return (
-            F.split(all_edges, sections, dim=0),
-            F.split(all_labels, sections, dim=0),
+            _split_frontiers(all_edges, sections),
+            _split_frontiers(all_labels, sections),
         )
     else:
         sections = utils.toindex(ret(1)).tonumpy().tolist()
-        return F.split(all_edges, sections, dim=0)
+        return _split_frontiers(all_edges, sections)
 
 
 _init_api("dgl.traversal")

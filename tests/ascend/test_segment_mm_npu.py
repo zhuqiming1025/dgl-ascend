@@ -3,11 +3,8 @@
 模式 B（无评测集）自建 golden + 用例。golden 为 torch CPU FP32 参考实现，
 Per-segment GEMM per math definition，不复用被测 NPU kernel，保证比对独立性。
 
-测试框架：pytest，单文件组织 L0/L1/L2 + 白盒补充共 61 用例
-（SegmentMM: L0 5 + L1 10 + L2 func 6 + L2 异常 8 + WB 9 = 38，
- SegmentMMBackwardB: L0 4 + L1 6 + L2 func 3 + L2 异常 3 + WB 7 = 23）。
-白盒用例（WB-*）由源码分支枚举驱动，覆盖 M/K/N 尾块、K-split 累加、
-kFractal 循环、多核边界、尾核空闲早返回等内部分支。
+覆盖 M/K/N 尾块、K-split 累加、多核边界与空分组，以及
+CPU/NPU seglen 和各浮点类型在公开 Python 接口上的前向和双梯度。
 
 精度口径：float32 混合容差（rtol=2^-10, atol=2^-16, matched_ratio>=0.99,
 max_abs_error<=1e-2 固定上限，对齐 ops-precision-standard float_compute 3 FP32 列），
@@ -18,7 +15,7 @@ nan/inf 用 isnan/isinf 等价判定不套混合容差。
     b_trans=false/true 两条路径；a_trans 恒 false（dispatch CHECK 约束）。
   - SegmentMMBackwardB：经 `_segment_mm_backward_B`（dgl._sparse_ops）。
   - a_trans=true 异常用例走原始 C API `_CAPI_DGLKernelSEGMENTMM`。
-seglen 须在 CPU（dispatch CHECK_EQ 约束）。
+seglen 支持 CPU 及与 A 相同的 NPU。
 """
 from __future__ import annotations
 
@@ -699,31 +696,16 @@ def _build_normal_fwd_inputs(idtype="int32", dtype=torch.float32):
     return A, B, seglen
 
 
-def test_l2_smm_01_half_dtype(npu_device):
-    """L2-SMM-01: DType=float16 → LOG(FATAL)/报错。"""
-    A, B, seglen = _build_normal_fwd_inputs(dtype=torch.float16)
-    C = torch.empty((5, 6), device=npu_device, dtype=torch.float16)
-    A_npu, B_npu = A.to(npu_device), B.to(npu_device)
-    with pytest.raises(Exception):
-        _segment_mm(A_npu, B_npu, C, seglen, b_trans=False)
-
-
-def test_l2_smm_02_bfloat16_dtype(npu_device):
-    """L2-SMM-02: DType=bfloat16 → LOG(FATAL)/报错。"""
-    A, B, seglen = _build_normal_fwd_inputs(dtype=torch.bfloat16)
-    C = torch.empty((5, 6), device=npu_device, dtype=torch.bfloat16)
-    A_npu, B_npu = A.to(npu_device), B.to(npu_device)
-    with pytest.raises(Exception):
-        _segment_mm(A_npu, B_npu, C, seglen, b_trans=False)
-
-
-def test_l2_smm_03_double_dtype(npu_device):
-    """L2-SMM-03: DType=float64 → LOG(FATAL)/报错（Ascend 无 double GEMM）。"""
-    A, B, seglen = _build_normal_fwd_inputs(dtype=torch.float64)
-    C = torch.empty((5, 6), device=npu_device, dtype=torch.float64)
-    A_npu, B_npu = A.to(npu_device), B.to(npu_device)
-    with pytest.raises(Exception):
-        _segment_mm(A_npu, B_npu, C, seglen, b_trans=False)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+@pytest.mark.parametrize("device_lengths", [False, True])
+def test_segment_mm_precision(npu_device, dtype, device_lengths):
+    A, B, lens = _build_normal_fwd_inputs(dtype=dtype)
+    out = torch.empty((5, 6), device=npu_device, dtype=dtype)
+    _segment_mm(A.to(npu_device), B.to(npu_device), out,
+                lens.to(npu_device) if device_lengths else lens)
+    want = torch.cat([chunk.double() @ matrix.double()
+                      for chunk, matrix in zip(A.split(lens.tolist()), B)])
+    torch.testing.assert_close(out.cpu(), want.to(dtype))
 
 
 def test_l2_smm_04_a_trans_true(npu_device):
@@ -736,16 +718,6 @@ def test_l2_smm_04_a_trans_true(npu_device):
             to_dgl_nd(A_npu), to_dgl_nd(B_npu), to_dgl_nd_for_write(C),
             to_dgl_nd(seglen), True, False,
         )
-
-
-def test_l2_smm_05_seglen_on_device(npu_device):
-    """L2-SMM-05: seglen_A 在 Device → CHECK_EQ(ctx, kDGLCPU) 失败，报错。"""
-    A, B, seglen = _build_normal_fwd_inputs()
-    seglen_dev = seglen.to(npu_device)
-    A_npu, B_npu = A.to(npu_device), B.to(npu_device)
-    C = torch.empty((5, 6), device=npu_device, dtype=torch.float32)
-    with pytest.raises(Exception):
-        _segment_mm(A_npu, B_npu, C, seglen_dev, b_trans=False)
 
 
 def test_l2_smm_06_b_seglen_mismatch(npu_device):
@@ -786,27 +758,15 @@ def test_l2_smm_08_k_mismatch_trans(npu_device):
 # L2 异常用例 —— SegmentMMBackwardB 参数校验
 # ---------------------------------------------------------------------------
 
-def test_l2_bwd_01_half_dtype(npu_device):
-    """L2-BWD-01: 反向 DType=float16 → LOG(FATAL)/报错。"""
-    seglen = torch.tensor([2, 3], dtype=torch.int32)
-    A = gen_tensor((5, 4), "normal", dtype=torch.float16, seed=200)
-    dC = gen_tensor((5, 6), "normal", dtype=torch.float16, seed=201)
-    dB = torch.empty((2, 4, 6), device=npu_device, dtype=torch.float16)
-    A_npu, dC_npu = A.to(npu_device), dC.to(npu_device)
-    with pytest.raises(Exception):
-        _segment_mm_backward_B(A_npu, dC_npu, dB, seglen)
-
-
-def test_l2_bwd_02_seglen_on_device(npu_device):
-    """L2-BWD-02: 反向 seglen 在 Device → CHECK 失败。"""
-    seglen = torch.tensor([2, 3], dtype=torch.int32)
-    A = gen_tensor((5, 4), "normal", seed=200)
-    dC = gen_tensor((5, 6), "normal", seed=201)
-    seglen_dev = seglen.to(npu_device)
-    A_npu, dC_npu = A.to(npu_device), dC.to(npu_device)
-    dB = torch.empty((2, 4, 6), device=npu_device, dtype=torch.float32)
-    with pytest.raises(Exception):
-        _segment_mm_backward_B(A_npu, dC_npu, dB, seglen_dev)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+def test_segment_mm_backward_precision(npu_device, dtype):
+    A, _, lens = _build_normal_fwd_inputs(dtype=dtype)
+    dc = gen_tensor((5, 6), "normal", dtype=dtype, seed=201)
+    db = torch.empty((2, 4, 6), device=npu_device, dtype=dtype)
+    _segment_mm_backward_B(A.to(npu_device), dc.to(npu_device), db, lens.to(npu_device))
+    want = torch.stack([x.double().T @ y.double()
+                        for x, y in zip(A.split(lens.tolist()), dc.split(lens.tolist()))])
+    torch.testing.assert_close(db.cpu(), want.to(dtype))
 
 
 def test_l2_bwd_03_ksum_mismatch(npu_device):
@@ -839,6 +799,48 @@ ALL_CASE_IDS = (
         "L2-BWD-01", "L2-BWD-02", "L2-BWD-03",
     ]
 )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+@pytest.mark.parametrize("device_lengths", [False, True])
+def test_public_segment_mm_gradients(npu_device, dtype, device_lengths):
+    from dgl.ops import segment_mm
+    lengths = torch.tensor([2, 0, 4, 0], dtype=torch.int64)
+    rng = torch.Generator().manual_seed(77)
+    a0 = torch.randn(6, 11, generator=rng).to(dtype)
+    b0 = torch.randn(4, 11, 5, generator=rng).to(dtype)
+    dy = torch.randn(6, 5, generator=rng).to(dtype)
+    a = a0.to(npu_device).requires_grad_()
+    b = b0.to(npu_device).requires_grad_()
+    got = segment_mm(a, b, lengths.to(npu_device) if device_lengths else lengths)
+    got.backward(dy.to(npu_device))
+    aa, bb = a0.double().requires_grad_(), b0.double().requires_grad_()
+    want = torch.cat([x @ y for x, y in zip(aa.split(lengths.tolist()), bb)])
+    want.backward(dy.double())
+    for actual, expected in ((got, want), (a.grad, aa.grad), (b.grad, bb.grad)):
+        torch.testing.assert_close(actual.detach().cpu(), expected.detach().to(dtype))
+
+
+@pytest.mark.parametrize(
+    "lengths,k,n",
+    [([47, 49, 64], 16, 16), ([1, 17, 33], 65, 9), ([23, 17], 17, 33)],
+)
+def test_segment_mm_single_row_cube_tail(npu_device, lengths, k, n):
+    from dgl.ops import segment_mm
+
+    rng = torch.Generator().manual_seed(81)
+    a0 = torch.randn(sum(lengths), k, generator=rng)
+    b0 = torch.randn(len(lengths), k, n, generator=rng)
+    dy = torch.randn(sum(lengths), n, generator=rng)
+    a, b = a0.to(npu_device).requires_grad_(), b0.to(npu_device).requires_grad_()
+    got = segment_mm(a, b, torch.tensor(lengths))
+    got.backward(dy.to(npu_device))
+    ar, br = a0.double().requires_grad_(), b0.double().requires_grad_()
+    want = torch.cat([x @ y for x, y in zip(ar.split(lengths), br)])
+    want.backward(dy.double())
+    for actual, expected in ((got, want), (a.grad, ar.grad), (b.grad, br.grad)):
+        torch.testing.assert_close(actual.detach().cpu(), expected.detach().float(),
+                                   rtol=2e-5, atol=2e-5)
 
 
 if __name__ == "__main__":

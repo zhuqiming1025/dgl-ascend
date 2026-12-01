@@ -8,7 +8,7 @@ test_index_select_npu.py.
 Coverage: 46 cases — L0(6) + L1(24) + L2(9) + 补-1(1) blackbox + WB(6) whitebox.
   - L0/L1/补-1/WB: precision cases, asserted via mixed tolerance gate.
   - L2-1..L2-5: boundary cases.
-  - L2-6..L2-9: dtype LOG(FATAL) exception cases.
+  - L2-6..L2-9: supported and rejected feature dtypes.
 
 Golden: `dgl.backend.scatter_add` CPU dispatch → cpu::ScatterAdd (semantic
 authority). torch.Tensor.scatter_add_ is an auxiliary cross-check only.
@@ -546,9 +546,6 @@ CASES: List[Case] = [
 ]
 
 EXCEPTION_CASES: List[tuple] = [
-    ("L2-6", torch.float16, torch.int32, "DType=half LOG(FATAL)"),
-    ("L2-7", torch.bfloat16, torch.int64, "DType=bfloat16 LOG(FATAL)"),
-    ("L2-8", torch.float64, torch.int32, "DType=double LOG(FATAL)"),
     ("L2-9", torch.int8, torch.int32, "DType=非浮点 LOG(FATAL)"),
 ]
 
@@ -636,6 +633,20 @@ def _make_precision_test(case):
 for _c in CASES:
     fn = _make_precision_test(_c)
     globals()[fn.__name__] = fn
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+@pytest.mark.parametrize("idtype", [torch.int32, torch.int64])
+def test_scatter_accumulation_precision(dtype, idtype):
+    device = _get_npu_device()
+    # The middle term would be lost by rounding after each FP16 update
+    # or by using FP32 for a double reduction.
+    large = 4096.0 if dtype != torch.float64 else float(2 ** 42)
+    values = torch.tensor([large, 1.0, -large], dtype=dtype).reshape(3, 1)
+    indices = torch.tensor([1, 1, 1], dtype=idtype)
+    output = F.scatter_add(values.to(device), indices.to(device), 3)
+    torch.testing.assert_close(output.cpu(), torch.tensor([[0], [1], [0]], dtype=dtype),
+                               rtol=0, atol=0)
 
 
 # ---------------------------------------------------------------------------

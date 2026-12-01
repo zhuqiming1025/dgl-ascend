@@ -1,34 +1,12 @@
-#include <dgl/array.h>
-#include <dgl/aten/array_ops.h>
-#include <dgl/runtime/device_api.h>
-#include "../kernel_decl.h"
-#include <vector>
-#include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <dmlc/logging.h>
-#include <cstdint>
-
-#include <cstring>
-
 #ifdef DGL_USE_ASCEND
-#include <acl/acl.h>
-#include <acl/acl_rt.h>
-#define ASCEND_CALL(func)                                                \
-  {                                                                      \
-    aclError e = (func);                                                 \
-    CHECK(e == ACL_SUCCESS) << "Ascend Error, code: " << e; \
-  }
 
-constexpr uint32_t kCubeCoreCount = 20;
-constexpr uint32_t kGatherMmBlockLen = 16;
-constexpr uint32_t kGatherMmC0Float = 8;
-constexpr uint32_t kGatherMmMaxKTile = 64;
-constexpr uint32_t kGatherMmMaxNTile = 64;
-
-#ifndef ACLRT_LAUNCH_KERNEL
-#define ACLRT_LAUNCH_KERNEL(kernel_func) aclrtlaunch_##kernel_func
-#endif
+#include "../kernel_decl.h"
+#include "array_sequence.h"
+#include "grouped_mm.h"
+#include "grouped_mm_tiling.h"
+#include "index_select.h"
+#include "scatter_add.h"
+#include "sparse_launch.h"
 
 extern "C" uint32_t aclrtlaunch_gather_mm_k1(
     uint32_t blockDim, aclrtStream stream,
@@ -38,12 +16,6 @@ extern "C" uint32_t aclrtlaunch_gather_mm_k1(
     uint32_t m, uint32_t k, uint32_t n,
     uint32_t numGroups, uint32_t nTile, uint32_t kTile);
 
-extern "C" uint32_t aclrtlaunch_gather_mm_scatter_aiv(
-    uint32_t blockDim, aclrtStream stream,
-    void* cWsData, void* cData,
-    void* scatterIdxData,
-    uint32_t m, uint32_t n, uint32_t isScatter);
-
 extern "C" uint32_t aclrtlaunch_gather_mm_k2(
     uint32_t blockDim, aclrtStream stream,
     void* aData, void* bData, void* cData,
@@ -52,493 +24,197 @@ extern "C" uint32_t aclrtlaunch_gather_mm_k2(
     uint32_t m, uint32_t k, uint32_t n,
     uint32_t numGroups, uint32_t nTile);
 
-// Reuse SegmentMM tiling logic.
-static void ComputeGatherMmTiling(uint32_t m, uint32_t n, uint32_t k,
-                                  uint32_t &nTile, uint32_t &blockDim) {
-  uint32_t nt = kGatherMmMaxNTile;
-  if (nt > n) nt = n;
-  nt = (nt / kGatherMmBlockLen) * kGatherMmBlockLen;
-  if (nt == 0) nt = kGatherMmBlockLen;
-  nTile = nt;
-  blockDim = kCubeCoreCount;
-}
-
-static uint32_t ComputeGatherMmKTile(uint32_t k) {
-  uint32_t kt = k;
-  if (kt > kGatherMmMaxKTile) kt = kGatherMmMaxKTile;
-  kt = (kt / kGatherMmC0Float) * kGatherMmC0Float;
-  if (kt == 0) kt = kGatherMmC0Float;
-  return kt;
-}
-
-// ---------------------------------------------------------------------------
-// Host-side grouping: sort rows by group key, build seglen / group_offsets /
-// permuted index arrays.
-// ---------------------------------------------------------------------------
-
-// Group entry: (key, original_row). Sorted by key to form contiguous groups.
-struct GroupEntry {
-  uint32_t key;
-  uint32_t row;
-};
-
-static bool GroupEntryCmp(const GroupEntry &a, const GroupEntry &b) {
-  return a.key < b.key;
-}
-
-// Build grouping metadata on host.
-// Inputs: keys[m] (group key per row), idx_a[m], idx_b[m] (A/B row indices).
-// Outputs: seglen[numGroups], groupOffsets[numGroups], rowPerm[m],
-//          idxAPerm[m], keyGroup[numGroups] (the key value per group).
-static void BuildGrouping(const std::vector<uint32_t> &keys,
-                          const std::vector<uint32_t> &idx_a,
-                          const std::vector<uint32_t> &idx_b,
-                          std::vector<uint32_t> &seglen,
-                          std::vector<uint32_t> &groupOffsets,
-                          std::vector<uint32_t> &rowPerm,
-                          std::vector<uint32_t> &idxAPerm,
-                          std::vector<uint32_t> &idxBPerm,
-                          std::vector<uint32_t> &keyGroup,
-                          uint32_t &numGroups) {
-  uint32_t m = static_cast<uint32_t>(keys.size());
-  std::vector<GroupEntry> entries(m);
-  for (uint32_t i = 0; i < m; ++i) {
-    entries[i].key = keys[i];
-    entries[i].row = i;
-  }
-  // Stable sort by key.
-  std::stable_sort(entries.begin(), entries.end(), GroupEntryCmp);
-
-  rowPerm.resize(m);
-  idxAPerm.resize(m);
-  if (!idx_b.empty()) idxBPerm.resize(m);
-
-  seglen.clear();
-  groupOffsets.clear();
-  keyGroup.clear();
-  uint32_t offset = 0;
-  numGroups = 0;
-  uint32_t i = 0;
-  while (i < m) {
-    uint32_t curKey = entries[i].key;
-    uint32_t j = i;
-    while (j < m && entries[j].key == curKey) ++j;
-    uint32_t groupSize = j - i;
-    seglen.push_back(groupSize);
-    groupOffsets.push_back(offset);
-    keyGroup.push_back(curKey);
-    for (uint32_t k = i; k < j; ++k) {
-      uint32_t origRow = entries[k].row;
-      rowPerm[offset] = origRow;
-      idxAPerm[offset] = idx_a[origRow];
-      if (!idx_b.empty()) idxBPerm[offset] = idx_b[origRow];
-      ++offset;
-    }
-    numGroups++;
-    i = j;
-  }
-}
-
-// Copy host vector to device NDArray (int32).
-static NDArray HostVecToDevice(const std::vector<uint32_t> &vec,
-                               const DGLContext &ctx) {
-  DGLContext cpu_ctx{kDGLCPU, 0};
-  int64_t size = static_cast<int64_t>(vec.size());
-  NDArray cpu_arr = NDArray::Empty({size}, DGLDataType{kDGLInt, 32, 1}, cpu_ctx);
-  if (size > 0) {
-    std::memcpy(cpu_arr.Ptr<uint32_t>(), vec.data(),
-                static_cast<size_t>(size) * sizeof(uint32_t));
-  }
-  return cpu_arr.CopyTo(ctx);
-}
-
-// ===========================================================================
-// GatherMMAscend: C[r,:] = A[idx_a[r],:] @ B[idx_b[r],:,:]  (B 3D)
-// ===========================================================================
-template <typename IdType, typename DType>
-static void GatherMMAscend(
-    const NDArray A, const NDArray B, NDArray C,
-    const NDArray idx_a, const NDArray idx_b) {
-  DGLContext ctx = A->ctx;
-  CHECK(ctx.device_type == kDGLAscend) << "Expected Ascend device context";
-  ASCEND_CALL(aclrtSetDevice(ctx.device_id));
-
-  int64_t m = A->shape[0];
-  int64_t k = A->shape[1];
-  int64_t n = B->shape[2];
-
-  if (m == 0) {
-    // Empty output: zero C.
-    size_t c_bytes = static_cast<size_t>(m) * n * sizeof(float);
-    if (c_bytes > 0) {
-      ASCEND_CALL(aclrtMemsetAsync(C.Ptr<void>(), c_bytes, 0, c_bytes, nullptr));
-      ASCEND_CALL(aclrtSynchronizeStream(nullptr));
-    }
-    return;
-  }
-
-  aclrtStream stream = nullptr;
-
-  // 1. D2H copy idx_a / idx_b (or generate arange if Null).
-  DGLContext cpu_ctx{kDGLCPU, 0};
-  std::vector<uint32_t> idx_a_host(m), idx_b_host(m);
-
-  if (dgl::aten::IsNullArray(idx_a)) {
-    for (int64_t i = 0; i < m; ++i) idx_a_host[i] = static_cast<uint32_t>(i);
-  } else {
-    NDArray idx_a_cpu = idx_a.CopyTo(cpu_ctx);
-    const IdType *pa = idx_a_cpu.Ptr<IdType>();
-    for (int64_t i = 0; i < m; ++i) idx_a_host[i] = static_cast<uint32_t>(pa[i]);
-  }
-
-  if (dgl::aten::IsNullArray(idx_b)) {
-    for (int64_t i = 0; i < m; ++i) idx_b_host[i] = static_cast<uint32_t>(i);
-  } else {
-    NDArray idx_b_cpu = idx_b.CopyTo(cpu_ctx);
-    const IdType *pb = idx_b_cpu.Ptr<IdType>();
-    for (int64_t i = 0; i < m; ++i) idx_b_host[i] = static_cast<uint32_t>(pb[i]);
-  }
-
-  // 2. Group by idx_b.
-  std::vector<uint32_t> keys(m);
-  for (int64_t i = 0; i < m; ++i) keys[i] = idx_b_host[i];
-
-  std::vector<uint32_t> seglen, groupOffsets, rowPerm, idxAPerm, idxBPerm, idxBGroup;
-  uint32_t numGroups;
-  // idx_b_perm not needed for K1 (B is loaded by idx_b_group, not per-row).
-  std::vector<uint32_t> dummyBPerm;
-  BuildGrouping(keys, idx_a_host, idx_b_host,
-                seglen, groupOffsets, rowPerm, idxAPerm, dummyBPerm, idxBGroup,
-                numGroups);
-
-  // 3. H2D copy metadata to device.
-  NDArray seglen_dev = HostVecToDevice(seglen, ctx);
-  NDArray group_offsets_dev = HostVecToDevice(groupOffsets, ctx);
-  NDArray idx_a_perm_dev = HostVecToDevice(idxAPerm, ctx);
-  NDArray idx_b_group_dev = HostVecToDevice(idxBGroup, ctx);
-  NDArray row_perm_dev = HostVecToDevice(rowPerm, ctx);
-
-  // 4. Allocate C_ws workspace (group-sorted, contiguous [m, n]).
-  NDArray c_ws = NDArray::Empty({m, n}, A->dtype, ctx);
-  size_t ws_bytes = static_cast<size_t>(m) * n * sizeof(float);
-  if (ws_bytes > 0) {
-    ASCEND_CALL(aclrtMemsetAsync(c_ws.Ptr<void>(), ws_bytes, 0, ws_bytes, stream));
-  }
-
-  // 5. Compute tiling.
-  uint32_t nTile, blockDimCube;
-  ComputeGatherMmTiling(static_cast<uint32_t>(m), static_cast<uint32_t>(n),
-                        static_cast<uint32_t>(k), nTile, blockDimCube);
-  uint32_t kTile = ComputeGatherMmKTile(static_cast<uint32_t>(k));
-  uint32_t blockDim = std::min(blockDimCube, numGroups);
-  if (blockDim == 0) blockDim = 1;
-
-  // 6. Launch K1 kernel (AIC Cube GEMM -> C_ws).
-  void* a_ptr = A.Ptr<void>();
-  void* b_ptr = B.Ptr<void>();
-  void* cws_ptr = c_ws.Ptr<void>();
-  void* seglen_ptr = seglen_dev.Ptr<void>();
-  void* group_offsets_ptr = group_offsets_dev.Ptr<void>();
-  void* idx_a_perm_ptr = idx_a_perm_dev.Ptr<void>();
-  void* idx_b_group_ptr = idx_b_group_dev.Ptr<void>();
-
-  aclError err = ACLRT_LAUNCH_KERNEL(gather_mm_k1)(
-      blockDim, stream, a_ptr, b_ptr, cws_ptr,
-      seglen_ptr, group_offsets_ptr, idx_a_perm_ptr, idx_b_group_ptr,
-      static_cast<uint32_t>(m), static_cast<uint32_t>(k), static_cast<uint32_t>(n),
-      numGroups, nTile, kTile);
-  if (err != ACL_SUCCESS) {
-    LOG(FATAL) << "gather_mm_k1 kernel launch failed: " << err;
-  }
-  ASCEND_CALL(aclrtSynchronizeStream(stream));
-
-  // 7. AIV scatter: C_ws[i] -> C[rowPerm[i]] (non-atomic, unique targets).
-  uint32_t aivBlockDim = std::min(kCubeCoreCount, static_cast<uint32_t>(m));
-  if (aivBlockDim == 0) aivBlockDim = 1;
-  void* c_ptr = C.Ptr<void>();
-  void* row_perm_ptr = row_perm_dev.Ptr<void>();
-
-  err = ACLRT_LAUNCH_KERNEL(gather_mm_scatter_aiv)(
-      aivBlockDim, stream, cws_ptr, c_ptr, row_perm_ptr,
-      static_cast<uint32_t>(m), static_cast<uint32_t>(n), 0u);
-  if (err != ACL_SUCCESS) {
-    LOG(FATAL) << "gather_mm_scatter_aiv kernel launch failed: " << err;
-  }
-  ASCEND_CALL(aclrtSynchronizeStream(stream));
-}
-
-//   Kernel1 (B 3D): C[idx_c[r],:] += A[idx_a[r],:] @ B[idx_b[r],:,:]
-//   Kernel2 (B 2D): C[idx_c[r],i,j] += A[idx_a[r],i] * B[idx_b[r],j]
-// ===========================================================================
-template <typename IdType, typename DType>
-static void GatherMMScatterAscend(
-    const NDArray A, const NDArray B, NDArray C,
-    const NDArray idx_a, const NDArray idx_b, const NDArray idx_c) {
-  DGLContext ctx = A->ctx;
-  CHECK(ctx.device_type == kDGLAscend) << "Expected Ascend device context";
-  ASCEND_CALL(aclrtSetDevice(ctx.device_id));
-
-  int64_t m = A->shape[0];
-  int64_t k = A->shape[1];
-  bool b_is_2d = (B->ndim == 2);
-  int64_t n = b_is_2d ? B->shape[1] : B->shape[2];
-
-  // Handle idx_c Null: degrade to GatherMM semantics (idx_c[r] = r).
-  bool idx_c_null = dgl::aten::IsNullArray(idx_c);
-
-  if (m == 0) {
-    return;  // Nothing to do.
-  }
-
-  aclrtStream stream = nullptr;
-
-  // Zero C (required for scatter accumulation).
-  size_t c_bytes = C.GetSize();
-  if (c_bytes > 0) {
-    ASCEND_CALL(aclrtMemsetAsync(C.Ptr<void>(), c_bytes, 0, c_bytes, stream));
-  }
-
-  // D2H copy idx arrays.
-  DGLContext cpu_ctx{kDGLCPU, 0};
-  std::vector<uint32_t> idx_a_host(m), idx_b_host(m), idx_c_host(m);
-
-  if (dgl::aten::IsNullArray(idx_a)) {
-    for (int64_t i = 0; i < m; ++i) idx_a_host[i] = static_cast<uint32_t>(i);
-  } else {
-    NDArray idx_a_cpu = idx_a.CopyTo(cpu_ctx);
-    const IdType *pa = idx_a_cpu.Ptr<IdType>();
-    for (int64_t i = 0; i < m; ++i) idx_a_host[i] = static_cast<uint32_t>(pa[i]);
-  }
-
-  if (dgl::aten::IsNullArray(idx_b)) {
-    for (int64_t i = 0; i < m; ++i) idx_b_host[i] = static_cast<uint32_t>(i);
-  } else {
-    NDArray idx_b_cpu = idx_b.CopyTo(cpu_ctx);
-    const IdType *pb = idx_b_cpu.Ptr<IdType>();
-    for (int64_t i = 0; i < m; ++i) idx_b_host[i] = static_cast<uint32_t>(pb[i]);
-  }
-
-  if (idx_c_null) {
-    for (int64_t i = 0; i < m; ++i) idx_c_host[i] = static_cast<uint32_t>(i);
-  } else {
-    NDArray idx_c_cpu = idx_c.CopyTo(cpu_ctx);
-    const IdType *pc = idx_c_cpu.Ptr<IdType>();
-    for (int64_t i = 0; i < m; ++i) idx_c_host[i] = static_cast<uint32_t>(pc[i]);
-  }
-
-  if (!b_is_2d) {
-    // ---- Kernel1 (B 3D): group by idx_b ----
-    std::vector<uint32_t> keys(m);
-    for (int64_t i = 0; i < m; ++i) keys[i] = idx_b_host[i];
-
-    std::vector<uint32_t> seglen, groupOffsets, rowPerm, idxAPerm, idxBPerm, idxBGroup;
-    uint32_t numGroups;
-    std::vector<uint32_t> dummyBPerm;
-    BuildGrouping(keys, idx_a_host, idx_b_host,
-                  seglen, groupOffsets, rowPerm, idxAPerm, dummyBPerm, idxBGroup,
-                  numGroups);
-
-    NDArray seglen_dev = HostVecToDevice(seglen, ctx);
-    NDArray group_offsets_dev = HostVecToDevice(groupOffsets, ctx);
-    NDArray idx_a_perm_dev = HostVecToDevice(idxAPerm, ctx);
-    NDArray idx_b_group_dev = HostVecToDevice(idxBGroup, ctx);
-
-    // Build scatterIdx: scatterIdx[i] = idx_c[rowPerm[i]].
-    std::vector<uint32_t> scatterIdx(m);
-    for (int64_t i = 0; i < m; ++i) {
-      scatterIdx[i] = idx_c_host[rowPerm[i]];
-    }
-    NDArray scatter_idx_dev = HostVecToDevice(scatterIdx, ctx);
-
-    // C_ws workspace.
-    NDArray c_ws = NDArray::Empty({m, n}, A->dtype, ctx);
-    size_t ws_bytes = static_cast<size_t>(m) * n * sizeof(float);
-    if (ws_bytes > 0) {
-      ASCEND_CALL(aclrtMemsetAsync(c_ws.Ptr<void>(), ws_bytes, 0, ws_bytes, stream));
-    }
-
-    uint32_t nTile, blockDimCube;
-    ComputeGatherMmTiling(static_cast<uint32_t>(m), static_cast<uint32_t>(n),
-                          static_cast<uint32_t>(k), nTile, blockDimCube);
-    uint32_t kTile = ComputeGatherMmKTile(static_cast<uint32_t>(k));
-    uint32_t blockDim = std::min(blockDimCube, numGroups);
-    if (blockDim == 0) blockDim = 1;
-
-    void* a_ptr = A.Ptr<void>();
-    void* b_ptr = B.Ptr<void>();
-    void* cws_ptr = c_ws.Ptr<void>();
-    void* c_ptr = C.Ptr<void>();
-
-    aclError err = ACLRT_LAUNCH_KERNEL(gather_mm_k1)(
-        blockDim, stream, a_ptr, b_ptr, cws_ptr,
-        seglen_dev.Ptr<void>(), group_offsets_dev.Ptr<void>(),
-        idx_a_perm_dev.Ptr<void>(), idx_b_group_dev.Ptr<void>(),
-        static_cast<uint32_t>(m), static_cast<uint32_t>(k), static_cast<uint32_t>(n),
-        numGroups, nTile, kTile);
-    if (err != ACL_SUCCESS) {
-      LOG(FATAL) << "gather_mm_k1 kernel launch failed: " << err;
-    }
-    ASCEND_CALL(aclrtSynchronizeStream(stream));
-
-    // AIV scatter: C_ws[i] -> C[scatterIdx[i]] with atomic add.
-    bool isScatter = !idx_c_null;
-    uint32_t aivBlockDim = std::min(kCubeCoreCount, static_cast<uint32_t>(m));
-    if (aivBlockDim == 0) aivBlockDim = 1;
-
-    err = ACLRT_LAUNCH_KERNEL(gather_mm_scatter_aiv)(
-        aivBlockDim, stream, cws_ptr, c_ptr, scatter_idx_dev.Ptr<void>(),
-        static_cast<uint32_t>(m), static_cast<uint32_t>(n), isScatter ? 1u : 0u);
-    if (err != ACL_SUCCESS) {
-      LOG(FATAL) << "gather_mm_scatter_aiv kernel launch failed: " << err;
-    }
-    ASCEND_CALL(aclrtSynchronizeStream(stream));
-
-  } else {
-    // ---- Kernel2 (B 2D): group by idx_c ----
-    std::vector<uint32_t> keys(m);
-    for (int64_t i = 0; i < m; ++i) keys[i] = idx_c_host[i];
-
-    std::vector<uint32_t> seglen, groupOffsets, rowPerm, idxAPerm, idxBPerm, idxCGroup;
-    uint32_t numGroups;
-    BuildGrouping(keys, idx_a_host, idx_b_host,
-                  seglen, groupOffsets, rowPerm, idxAPerm, idxBPerm, idxCGroup,
-                  numGroups);
-
-    NDArray seglen_dev = HostVecToDevice(seglen, ctx);
-    NDArray group_offsets_dev = HostVecToDevice(groupOffsets, ctx);
-    NDArray idx_a_perm_dev = HostVecToDevice(idxAPerm, ctx);
-    NDArray idx_b_perm_dev = HostVecToDevice(idxBPerm, ctx);
-    NDArray idx_c_group_dev = HostVecToDevice(idxCGroup, ctx);
-
-    uint32_t nTile, blockDimCube;
-    ComputeGatherMmTiling(static_cast<uint32_t>(m), static_cast<uint32_t>(n),
-                          static_cast<uint32_t>(k), nTile, blockDimCube);
-    uint32_t blockDim = std::min(blockDimCube, numGroups);
-    if (blockDim == 0) blockDim = 1;
-
-    void* a_ptr = A.Ptr<void>();
-    void* b_ptr = B.Ptr<void>();
-    void* c_ptr = C.Ptr<void>();
-
-    aclError err = ACLRT_LAUNCH_KERNEL(gather_mm_k2)(
-        blockDim, stream, a_ptr, b_ptr, c_ptr,
-        seglen_dev.Ptr<void>(), group_offsets_dev.Ptr<void>(),
-        idx_a_perm_dev.Ptr<void>(), idx_b_perm_dev.Ptr<void>(),
-        idx_c_group_dev.Ptr<void>(),
-        static_cast<uint32_t>(m), static_cast<uint32_t>(k), static_cast<uint32_t>(n),
-        numGroups, nTile);
-    if (err != ACL_SUCCESS) {
-      LOG(FATAL) << "gather_mm_k2 kernel launch failed: " << err;
-    }
-    ASCEND_CALL(aclrtSynchronizeStream(stream));
-  }
-}
-
-#endif  // DGL_USE_ASCEND
+extern "C" uint32_t aclrtlaunch_grouped_mm_groups(
+    uint32_t, aclrtStream, void*, void*, void*, int64_t, int64_t);
 
 namespace dgl {
 namespace aten {
+namespace ascend {
+namespace {
+extern "C" uint32_t aclrtlaunch_grouped_mm(
+    uint32_t, aclrtStream, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*);
 
-template <int XPU, typename IdType, typename DType>
-void GatherMM(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b);
-
-template <int XPU, typename IdType, typename DType>
-void GatherMMScatter(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b, const NDArray idx_c);
-
-#ifdef DGL_USE_ASCEND
-
-// ---- GatherMM Ascend specializations (int32/int64 x float32) ----
-template <>
-void GatherMM<kDGLAscend, int32_t, float>(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b) {
-  GatherMMAscend<int32_t, float>(A, B, out, idx_a, idx_b);
+bool TryGatherCube(const GroupedMMTiling& p, NDArray a, NDArray b, NDArray c,
+                   IdArray ia, IdArray ib, IdArray ic, aclrtStream stream) {
+  const bool outer = p.mode == GroupedMM::GatherOuter;
+  if (p.feature != 32 || (!outer && p.mode != GroupedMM::Gather) ||
+      p.rows < 128 || !p.k || p.k > 64 || p.k % 8 || !p.n || p.n > 64 || p.n % 8 ||
+      p.rows > INT32_MAX || p.a_rows > INT32_MAX || p.b_rows > INT32_MAX ||
+      p.c_rows > INT32_MAX || p.a_rows > INT32_MAX / p.k ||
+      p.b_rows > INT32_MAX / (outer ? p.n : p.k * p.n) ||
+      p.c_rows > INT32_MAX / (outer ? p.k * p.n : p.n) ||
+      p.rows > INT32_MAX / p.n) return false;
+  const int64_t groups = outer ? p.c_rows : p.b_rows;
+  if (!groups || groups > p.rows) return false;
+  const uint32_t blocks = std::min<int64_t>(groups, 20);
+  const auto ctx = a->ctx;
+  const auto ids = Range(0, p.rows, 32, ctx);
+  const auto group_ids = Range(0, groups, 32, ctx);
+  auto key_arg = outer ? ic : ib;
+  auto keys = key_arg.defined() ? AsNumBits(key_arg, 32) : ids;
+  IdArray sorted, order;
+  std::tie(sorted, order) = impl::SortAscend(keys, 0);
+  auto positions = AsNumBits(order, 32);
+  auto permute = [&](IdArray idx) {
+    return idx.defined() ? IndexSelect(AsNumBits(idx, 32), positions) : positions;
+  };
+  auto pa = permute(ia);
+  auto counts = NewIdArray(groups, ctx, 32);
+  auto starts = NewIdArray(groups, ctx, 32);
+  CheckSparseLaunch(aclrtlaunch_grouped_mm_groups(
+      SparseBlockCount(ctx, groups), stream, SparsePointer(sorted), SparsePointer(starts),
+      SparsePointer(counts), p.rows, groups), "prepare grouped Cube MM");
+  const uint32_t n_tile = std::max<int64_t>(16, p.n / 16 * 16);
+  CheckSparseLaunch(aclrtMemsetAsync(SparsePointer(c), c.GetSize(), 0, c.GetSize(), stream),
+                    "clear grouped Cube MM output");
+  if (outer) {
+    auto pb = permute(ib);
+    CheckSparseLaunch(aclrtlaunch_gather_mm_k2(
+        blocks, stream, SparsePointer(a), SparsePointer(b), SparsePointer(c),
+        SparsePointer(counts), SparsePointer(starts), SparsePointer(pa), SparsePointer(pb),
+        SparsePointer(group_ids), p.rows, p.k, p.n, groups, n_tile), "gather_mm_k2");
+    CheckSparseLaunch(aclrtSynchronizeStream(stream), "gather_mm_k2 sync");
+  } else {
+    auto temp = NDArray::Empty({p.rows, p.n}, a->dtype, ctx);
+    auto destinations = permute(ic);
+    const uint32_t k_tile = std::max<int64_t>(8, p.k / 8 * 8);
+    CheckSparseLaunch(aclrtlaunch_gather_mm_k1(
+        blocks, stream, SparsePointer(a), SparsePointer(b), SparsePointer(temp),
+        SparsePointer(counts), SparsePointer(starts), SparsePointer(pa), SparsePointer(group_ids),
+        p.rows, p.k, p.n, groups, n_tile, k_tile), "gather_mm_k1");
+    // The Cube workspace is grouped by weight matrix. Restore the original
+    // row order, or add colliding output rows through the shared row kernel.
+    if (ic.defined())
+      ScatterAccumulate({{temp, destinations, NDArray()}}, c, 0);
+    else
+      CopyIndexedRows(temp, destinations, c, true);
+  }
+  return true;
 }
 
-template <>
-void GatherMM<kDGLAscend, int64_t, float>(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b) {
-  GatherMMAscend<int64_t, float>(A, B, out, idx_a, idx_b);
+void LaunchGrouped(const GroupedMMTiling& tiling, NDArray a, NDArray b, NDArray c,
+                   IdArray ia, IdArray ib, IdArray ic, IdArray offsets) {
+  const auto ctx = a->ctx;
+  CHECK_SAME_CONTEXT(a, b);
+  CHECK_SAME_CONTEXT(a, c);
+  CHECK_SAME_DTYPE(a, b);
+  CHECK_SAME_DTYPE(a, c);
+  CheckSparseLaunch(aclrtSetDevice(ctx.device_id), "aclrtSetDevice");
+  const auto stream = runtime::getCurrentAscendStream();
+  runtime::Workspace<void> config(runtime::DeviceAPI::Get(ctx), ctx, sizeof(tiling));
+  CheckSparseLaunch(aclrtMemcpy(config.get(), sizeof(tiling), &tiling, sizeof(tiling),
+                                ACL_MEMCPY_HOST_TO_DEVICE), "grouped MM configuration");
+  auto launch = [&](uint32_t blocks, NDArray keys, IdArray order, IdArray errors) {
+    CheckSparseLaunch(aclrtlaunch_grouped_mm(
+        blocks, stream, SparsePointer(a), SparsePointer(b), SparsePointer(c),
+        SparsePointer(ia), SparsePointer(ib), SparsePointer(keys), SparsePointer(order),
+        SparsePointer(offsets), config.get(), SparsePointer(errors)), "grouped MM");
+    CheckSparseLaunch(aclrtSynchronizeStream(stream), "synchronize grouped MM");
+  };
+  const uint32_t check_blocks = SparseBlockCount(ctx, std::max<int64_t>(1, tiling.rows));
+  auto errors = NewIdArray(check_blocks * 4, ctx, 64);
+  launch(check_blocks, ic, {}, errors);
+  const auto status = errors.ToVector<int64_t>();
+  for (size_t i = 0; i < status.size(); i += 4)
+    CHECK_EQ(status[i], 0) << "Invalid grouped MM index or segment lengths";
+  if (!tiling.outputs) return;
+  if (TryGatherCube(tiling, a, b, c, ia, ib, ic, stream)) return;
+  NDArray keys, order;
+  if (ic.defined()) std::tie(keys, order) = impl::SortAscend(ic, 0);
+  launch(SparseBlockCount(ctx, tiling.outputs), keys, order, {});
 }
 
-// half / double: not supported on Ascend in this version.
-template <>
-void GatherMM<kDGLAscend, int32_t, uint16_t>(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b) {
-  LOG(FATAL) << "GatherMM on Ascend: half precision not supported yet.";
+uint32_t FeatureCode(NDArray a) {
+  return a->dtype.code == kDGLBfloat ? 17 : a->dtype.bits;
 }
 
-template <>
-void GatherMM<kDGLAscend, int64_t, uint16_t>(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b) {
-  LOG(FATAL) << "GatherMM on Ascend: half precision not supported yet.";
+IdArray IndexOperand(IdArray idx, DGLContext ctx, int64_t length) {
+  if (!idx.defined() || IsNullArray(idx)) return {};
+  CHECK(idx->ctx == ctx);
+  CHECK_EQ(idx->ndim, 1);
+  CHECK_EQ(idx->shape[0], length);
+  CHECK(idx->dtype.code == kDGLInt && (idx->dtype.bits == 32 || idx->dtype.bits == 64));
+  return idx;
+}
+}  // namespace
+
+void GroupedGatherMM(NDArray a, NDArray b, NDArray c, IdArray ia, IdArray ib, IdArray ic) {
+  const bool outer = b->ndim == 2;
+  CHECK(outer || b->ndim == 3);
+  CHECK_EQ(c->ndim, outer ? 3 : 2);
+  CHECK_EQ(c->shape[c->ndim - 1], b->shape[b->ndim - 1]);
+  CHECK_EQ(a->shape[1], outer ? c->shape[1] : b->shape[1]);
+  // An explicitly empty device index differs from the CPU sentinel used for None.
+  int64_t rows = a->shape[0];
+  for (auto idx : {ia, ib, ic}) {
+    if (idx.defined() && idx->ctx == a->ctx) {
+      rows = idx->shape[0];
+      break;
+    }
+  }
+  ia = IndexOperand(ia, a->ctx, rows);
+  ib = IndexOperand(ib, a->ctx, rows);
+  ic = IndexOperand(ic, a->ctx, rows);
+  if (!ic.defined() && rows) CHECK_EQ(rows, c->shape[0]);
+  GroupedMMTiling t{rows, a->shape[0], b->shape[0], c->shape[0], a->shape[1],
+                    b->shape[b->ndim - 1], c.NumElements(),
+                    outer ? GroupedMM::GatherOuter : GroupedMM::Gather,
+                    FeatureCode(a), ia.defined() ? ia->dtype.bits : 0u,
+                    ib.defined() ? ib->dtype.bits : 0u, ic.defined() ? ic->dtype.bits : 0u};
+  if (rows == 0) {
+    CHECK_SAME_CONTEXT(a, c);
+    CHECK_SAME_DTYPE(a, c);
+    if (t.outputs) {
+      CheckSparseLaunch(aclrtSetDevice(a->ctx.device_id), "aclrtSetDevice");
+      CheckSparseLaunch(aclrtMemset(SparsePointer(c), c.GetSize(), 0, c.GetSize()), "empty gather MM");
+    }
+    return;
+  }
+  LaunchGrouped(t, a, b, c, ia, ib, ic, {});
 }
 
-template <>
-void GatherMM<kDGLAscend, int32_t, double>(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b) {
-  LOG(FATAL) << "GatherMM on Ascend: double precision not supported yet.";
+void GroupedSegmentMM(NDArray a, NDArray b, NDArray c, IdArray lens,
+                      bool transpose, bool backward) {
+  CHECK_EQ(c->ndim, backward ? 3 : 2);
+  const int64_t groups = lens.NumElements();
+  CHECK_EQ(groups, backward ? c->shape[0] : b->shape[0]);
+  CHECK_EQ(c->shape[c->ndim - 1], b->shape[transpose ? 1 : b->ndim - 1]);
+  if (backward) {
+    CHECK_EQ(c->shape[1], a->shape[1]);
+  } else {
+    CHECK_EQ(c->shape[0], a->shape[0]);
+  }
+  auto ctx = a->ctx;
+  if (lens->ctx != ctx) lens = lens.CopyTo(ctx);
+  auto offsets = impl::CumSumAscend(AsNumBits(lens, 64), true);
+  GroupedMMTiling t{a->shape[0], a->shape[0], b->shape[0], c->shape[0],
+                    a->shape[1], c->shape[c->ndim - 1], c.NumElements(),
+                    backward ? GroupedMM::SegmentOuter :
+                        transpose ? GroupedMM::SegmentTranspose : GroupedMM::Segment,
+                    FeatureCode(a), 0, 0, 0};
+  LaunchGrouped(t, a, b, c, {}, {}, {}, offsets);
 }
+}  // namespace ascend
 
-template <>
-void GatherMM<kDGLAscend, int64_t, double>(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b) {
-  LOG(FATAL) << "GatherMM on Ascend: double precision not supported yet.";
-}
-
-// ---- GatherMMScatter Ascend specializations ----
-template <>
-void GatherMMScatter<kDGLAscend, int32_t, float>(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b, const NDArray idx_c) {
-  GatherMMScatterAscend<int32_t, float>(A, B, out, idx_a, idx_b, idx_c);
-}
-
-template <>
-void GatherMMScatter<kDGLAscend, int64_t, float>(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b, const NDArray idx_c) {
-  GatherMMScatterAscend<int64_t, float>(A, B, out, idx_a, idx_b, idx_c);
-}
-
-template <>
-void GatherMMScatter<kDGLAscend, int32_t, uint16_t>(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b, const NDArray idx_c) {
-  LOG(FATAL) << "GatherMMScatter on Ascend: half precision not supported yet.";
-}
-
-template <>
-void GatherMMScatter<kDGLAscend, int64_t, uint16_t>(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b, const NDArray idx_c) {
-  LOG(FATAL) << "GatherMMScatter on Ascend: half precision not supported yet.";
-}
-
-template <>
-void GatherMMScatter<kDGLAscend, int32_t, double>(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b, const NDArray idx_c) {
-  LOG(FATAL) << "GatherMMScatter on Ascend: double precision not supported yet.";
-}
-
-template <>
-void GatherMMScatter<kDGLAscend, int64_t, double>(
-    const NDArray A, const NDArray B, NDArray out, const NDArray idx_a,
-    const NDArray idx_b, const NDArray idx_c) {
-  LOG(FATAL) << "GatherMMScatter on Ascend: double precision not supported yet.";
-}
-
-#endif  // DGL_USE_ASCEND
+#define DGL_GATHER_MM_IMPL(Index, Feature)                                      \
+  template <>                                                                   \
+  void GatherMM<kDGLAscend, Index, Feature>(                                    \
+      NDArray a, NDArray b, NDArray c, NDArray ia, NDArray ib) {                 \
+    ascend::GroupedGatherMM(a, b, c, ia, ib, {});                               \
+  }                                                                             \
+  template <>                                                                   \
+  void GatherMMScatter<kDGLAscend, Index, Feature>(                             \
+      NDArray a, NDArray b, NDArray c, NDArray ia, NDArray ib, NDArray ic) {     \
+    ascend::GroupedGatherMM(a, b, c, ia, ib, ic);                               \
+  }
+DGL_GATHER_MM_IMPL(int32_t, float)
+DGL_GATHER_MM_IMPL(int64_t, float)
+DGL_GATHER_MM_IMPL(int32_t, uint16_t)
+DGL_GATHER_MM_IMPL(int64_t, uint16_t)
+DGL_GATHER_MM_IMPL(int32_t, double)
+DGL_GATHER_MM_IMPL(int64_t, double)
+#undef DGL_GATHER_MM_IMPL
 
 }  // namespace aten
 }  // namespace dgl
+#endif  // DGL_USE_ASCEND

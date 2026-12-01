@@ -4,13 +4,8 @@
 gather + matmul / 外积 scatter-累加，per math definition,
 不复用被测 NPU kernel，保证比对独立性（参照 test_segment_mm_npu.py 范式）。
 
-测试框架：pytest，单文件组织 L0/L1/L2 + 白盒补充共 86 用例
-（GatherMM: L0 5 + L1 10 + L2 func 6 + L2 异常 7 = 28；
- GatherMMScatter Kernel1: L0 5 + L1 7 + L2 func 5 + L2 异常 2 = 19；
- GatherMMScatter Kernel2: L0 4 + L1 5 + L2 func 4 + L2 异常(双路径共 2) = ...）。
-黑盒合计 62 = L0 14 + L1 22 + L2 func 15 + L2 异常 11。
-白盒补充 24 例（源码分支枚举：tiling 尾块/非对齐/多核边界/原子路径）。
-本文件包含黑盒用例（L0/L1/L2）与白盒补充用例（WB-* 前缀）。
+通过 C API 覆盖 tiling 尾块、非对齐、多核边界与散射累加；
+通过公开 Python 接口覆盖四种浮点类型的前向和反向传播。
 
 精度口径：float32 混合容差（rtol=2^-10, atol=2^-16, matched_ratio>=0.99,
 max_abs_error<=1e-2 固定上限，对齐 ops-precision-standard float_compute 3 FP32 列），
@@ -23,7 +18,7 @@ nan/inf 用 isnan/isinf 等价判定不套混合容差，空张量直接通过�
                         （底层 _CAPI_DGLKernelGATHERMMSCATTER，kernel.cc:580）
   - B.ndim==3 → Kernel1（逐行 GEMM scatter-累加）；B.ndim==2 → Kernel2（外积 scatter-累加）。
   - dispatch（kernel.cc:103/141）要求 idx_a/idx_b/idx_c 与 A 同设备（不同于 SegmentMM
-    seglen 留 CPU）；idx 为 None 时取行号 r（数学定义），由 host/kernel 判空处理。
+    支持 CPU/NPU 上的 seglen）；idx 为 None 时取行号 r。
 
 Math definition source: requirement doc
 （idx_a/idx_b shape [m]、C shape [m,n]、m = A.shape[0]；idx_b-None 路径自洽要求
@@ -865,11 +860,7 @@ def test_whitebox_gather_mm(case: GmmCase, npu_device):
     """Whitebox cases: source-branch-driven coverage of tiling tails / misalignment /
     multi-core boundaries / atomic paths.
 
-    Known limitation: WB-K1-K02/K03 (K>64 + multi-group) trigger a Cube group-level
-    B-data isolation issue in gather_mm_cube_processor.h. xfail until fixed.
     """
-    if case.cid in ("WB-K1-K02", "WB-K1-K03"):
-        pytest.xfail("Known Cube group-level B-data isolation issue for K>64 + multi-group")
     A, B, idx_a, idx_b, idx_c = case.build()
     golden = _golden_for(case, A, B, idx_a, idx_b, idx_c)
     npu_out = _npu_call_for(case, A, B, idx_a, idx_b, idx_c, npu_device)
@@ -918,31 +909,13 @@ def _to_dev_npu(t: torch.Tensor, device: torch.device) -> torch.Tensor:
 
 # ---- GatherMM 异常（7） ----
 
-def test_gmm_ex_01_half_dtype(npu_device):
-    """GMM-EX-01: GatherMM DType=float16 → LOG(FATAL)/报错。"""
-    A, B, idx_a, idx_b = _build_normal_inputs_gmm(dtype=torch.float16)
-    A_n, B_n = _to_dev_npu(A, npu_device), _to_dev_npu(B, npu_device)
-    C = torch.empty((4, 6), device=npu_device, dtype=torch.float16)
-    with pytest.raises(Exception):
-        _gather_mm(A_n, B_n, C, _to_dev_npu(idx_a, npu_device), _to_dev_npu(idx_b, npu_device))
-
-
-def test_gmm_ex_02_bfloat16_dtype(npu_device):
-    """GMM-EX-02: GatherMM DType=bfloat16 → LOG(FATAL)/报错。"""
-    A, B, idx_a, idx_b = _build_normal_inputs_gmm(dtype=torch.bfloat16)
-    A_n, B_n = _to_dev_npu(A, npu_device), _to_dev_npu(B, npu_device)
-    C = torch.empty((4, 6), device=npu_device, dtype=torch.bfloat16)
-    with pytest.raises(Exception):
-        _gather_mm(A_n, B_n, C, _to_dev_npu(idx_a, npu_device), _to_dev_npu(idx_b, npu_device))
-
-
-def test_gmm_ex_03_double_dtype(npu_device):
-    """GMM-EX-03: GatherMM DType=float64 → LOG(FATAL)/报错（Ascend 无 double GEMM）。"""
-    A, B, idx_a, idx_b = _build_normal_inputs_gmm(dtype=torch.float64)
-    A_n, B_n = _to_dev_npu(A, npu_device), _to_dev_npu(B, npu_device)
-    C = torch.empty((4, 6), device=npu_device, dtype=torch.float64)
-    with pytest.raises(Exception):
-        _gather_mm(A_n, B_n, C, _to_dev_npu(idx_a, npu_device), _to_dev_npu(idx_b, npu_device))
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+def test_gmm_precision(npu_device, dtype):
+    A, B, ia, ib = _build_normal_inputs_gmm(dtype=dtype)
+    out = torch.empty((4, 6), device=npu_device, dtype=dtype)
+    _gather_mm(A.to(npu_device), B.to(npu_device), out, ia.to(npu_device), ib.to(npu_device))
+    want = torch.bmm(A[ia].double().unsqueeze(1), B[ib].double()).squeeze(1).to(dtype)
+    torch.testing.assert_close(out.cpu(), want)
 
 
 def test_gmm_ex_04_a_ndim_1(npu_device):
@@ -992,28 +965,20 @@ def test_gmm_ex_07_idx_a_null_idx_b_len_mismatch(npu_device):
 
 # ---- GatherMMScatter 异常（4） ----
 
-def test_gms_ex_01_k1_half_dtype(npu_device):
-    """GMS-EX-01: GatherMMScatter Kernel1 DType=half → LOG(FATAL)/报错。"""
-    A, B, idx_a, idx_b, idx_c = _build_normal_inputs_gms_k1(dtype=torch.float16)
-    A_n, B_n = _to_dev_npu(A, npu_device), _to_dev_npu(B, npu_device)
-    C = torch.empty((3, 6), device=npu_device, dtype=torch.float16)
-    with pytest.raises(Exception):
-        _gather_mm_scatter(A_n, B_n, C,
-                           _to_dev_npu(idx_a, npu_device),
-                           _to_dev_npu(idx_b, npu_device),
-                           _to_dev_npu(idx_c, npu_device))
-
-
-def test_gms_ex_02_k2_double_dtype(npu_device):
-    """GMS-EX-02: GatherMMScatter Kernel2 DType=double → LOG(FATAL)/报错。"""
-    A, B, idx_a, idx_b, idx_c = _build_normal_inputs_gms_k2(dtype=torch.float64)
-    A_n, B_n = _to_dev_npu(A, npu_device), _to_dev_npu(B, npu_device)
-    C = torch.empty((3, 8, 6), device=npu_device, dtype=torch.float64)
-    with pytest.raises(Exception):
-        _gather_mm_scatter(A_n, B_n, C,
-                           _to_dev_npu(idx_a, npu_device),
-                           _to_dev_npu(idx_b, npu_device),
-                           _to_dev_npu(idx_c, npu_device))
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+@pytest.mark.parametrize("outer", [False, True])
+def test_gms_precision(npu_device, dtype, outer):
+    builder = _build_normal_inputs_gms_k2 if outer else _build_normal_inputs_gms_k1
+    A, B, ia, ib, ic = builder(dtype=dtype)
+    shape = (3, 8, 6) if outer else (3, 6)
+    out = torch.empty(shape, device=npu_device, dtype=dtype)
+    _gather_mm_scatter(A.to(npu_device), B.to(npu_device), out,
+                       ia.to(npu_device), ib.to(npu_device), ic.to(npu_device))
+    left = A[ia].double()
+    right = B[ib].double()
+    products = left.unsqueeze(-1) * right.unsqueeze(1) if outer else torch.bmm(left.unsqueeze(1), right).squeeze(1)
+    want = torch.zeros(shape, dtype=torch.float64).index_add_(0, ic.long(), products)
+    torch.testing.assert_close(out.cpu(), want.to(dtype))
 
 
 def test_gms_ex_03_a_ndim_1(npu_device):
@@ -1065,6 +1030,69 @@ ALL_CASE_IDS = (
     ]
     + [c.cid for c in WB_CASES]
 )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+@pytest.mark.parametrize("shape", [(6, 65, 7), (160, 16, 16)])
+def test_public_gather_mm_gradients(npu_device, dtype, shape):
+    from dgl.ops import gather_mm
+    m, k, n = shape
+    rng = torch.Generator().manual_seed(81)
+    a0 = torch.randn(m, k, generator=rng).to(dtype)
+    b0 = torch.randn(4, k, n, generator=rng).to(dtype)
+    ids = torch.randint(0, 3, (m,), generator=rng, dtype=torch.int32)
+    dy = torch.randn(m, n, generator=rng).to(dtype)
+    a = a0.to(npu_device).requires_grad_()
+    b = b0.to(npu_device).requires_grad_()
+    got = gather_mm(a, b, idx_b=ids.to(npu_device))
+    got.backward(dy.to(npu_device))
+    a_ref = a0.double().requires_grad_()
+    b_ref = b0.double().requires_grad_()
+    want = torch.bmm(a_ref.unsqueeze(1), b_ref[ids]).squeeze(1)
+    want.backward(dy.double())
+    for actual, expected in ((got, want), (a.grad, a_ref.grad), (b.grad, b_ref.grad)):
+        torch.testing.assert_close(actual.detach().cpu(), expected.detach().to(dtype),
+                                   rtol=2e-5 if dtype == torch.float32 else None,
+                                   atol=2e-5 if dtype == torch.float32 else None)
+
+
+def test_optional_indices_and_different_query_length(npu_device):
+    from dgl import backend as F
+    a = torch.arange(14, dtype=torch.float64).reshape(7, 2)
+    b = torch.arange(12, dtype=torch.float64).reshape(3, 2, 2)
+    ia, ib = torch.tensor([2, 0, 2]), torch.tensor([0, 2, 2])
+    for x, y in ((ia, ib), (ia, None), (ia[:0], ib[:0])):
+        dx = a.to(npu_device).requires_grad_()
+        db = b.to(npu_device).requires_grad_()
+        out = F.gather_mm(dx, db, x.to(npu_device),
+                          None if y is None else y.to(npu_device))
+        left, right = a.clone().requires_grad_(), b.clone().requires_grad_()
+        want = torch.bmm(left[x].unsqueeze(1), right if y is None else right[y]).squeeze(1)
+        want.sum().backward()
+        out.sum().backward()
+        for result, expected in ((out, want), (dx.grad, left.grad), (db.grad, right.grad)):
+            torch.testing.assert_close(result.cpu(), expected)
+
+
+def test_gather_cube_repeated_input_rows_and_scatter(npu_device):
+    from dgl import backend as F
+
+    rng = torch.Generator().manual_seed(17)
+    rows, queries, groups, k, n = 70, 384, 3, 32, 16
+    a0 = torch.randn(rows, k, generator=rng)
+    b0 = torch.randn(groups, k, n, generator=rng)
+    ia = torch.randint(rows, (queries,), generator=rng)
+    ib = torch.randint(groups, (queries,), generator=rng)
+    dy = torch.randn(queries, n, generator=rng)
+    a, b = a0.to(npu_device).requires_grad_(), b0.to(npu_device).requires_grad_()
+    got = F.gather_mm(a, b, ia.to(npu_device), ib.to(npu_device))
+    got.backward(dy.to(npu_device))
+    ar, br = a0.double().requires_grad_(), b0.double().requires_grad_()
+    want = torch.bmm(ar[ia].unsqueeze(1), br[ib]).squeeze(1)
+    want.backward(dy.double())
+    for actual, expected in ((got, want), (a.grad, ar.grad), (b.grad, br.grad)):
+        torch.testing.assert_close(actual.detach().cpu(), expected.detach().float(),
+                                   rtol=2e-5, atol=2e-5)
 
 
 if __name__ == "__main__":

@@ -395,7 +395,7 @@ def test_biased_negative_bias_clamped():
 
 
 def test_biased_float64_bias():
-    """float64 bias is accepted (normalized to float32 on host)."""
+    """Positive FP64 tag weights match CPU select-all behavior."""
     device, cpu = _setup()
     if device is None:
         return
@@ -479,3 +479,38 @@ def test_npu_path_actually_taken():
         g, nodes, 2, torch.tensor([1.0, 1.0, 1.0]), edge_dir="out")
     assert sg.num_edges() > 0
     assert sg.device.type == "npu"
+
+
+@pytest.mark.parametrize("idtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("tag_count,dtype", [
+    (5, torch.float32), (5, torch.float64),
+    (1033, torch.float32), (1033, torch.float64),
+])
+def test_biased_wide_tags_extreme_weights_eids(idtype, tag_count, dtype):
+    device, _ = _setup()
+    if device is None:
+        pytest.skip("requires an Ascend NPU")
+    # The middle empty buckets force an upper_bound tag lookup. These edges
+    # are interleaved between two rows and are reordered inside the CSR.
+    tag = torch.tensor([0, tag_count-1, 1, tag_count-1, 0, 0])
+    edges = [(0, 3), (4, 2), (0, 5), (4, 1), (0, 2), (0, 1)]
+    g = _biased_out_graph(device, idtype, edges, 6, tag)
+    nodes = torch.tensor([0, 4, 5], dtype=idtype, device=device)
+    tiny = float.fromhex("0x0.0000000000001p-1022") if dtype == torch.float64 else 2.0**-149
+    bias = torch.zeros(tag_count, dtype=dtype)
+    bias[1] = tiny
+    bias[-1] = 2*tiny
+    # The maximum positive tag is beyond the original 1024-entry UB limit.
+    for value in (bias, bias.to(device)):
+        sampled = dgl.sampling.sample_neighbors_biased(g, nodes, 4, value, edge_dir="out")
+        ids = sampled.edata[dgl.EID].cpu().tolist()
+        assert sorted(ids) == [0, 1, 3, 4, 5]
+        src, dst = sampled.edges()
+        assert [edges[i] for i in ids] == list(zip(src.cpu().tolist(), dst.cpu().tolist()))
+        dgl.seed(123)
+        sampled = dgl.sampling.sample_neighbors_biased(g, nodes, 1800, value,
+                                                        replace=True, edge_dir="out")
+        ids = sampled.edata[dgl.EID].cpu().tolist()
+        assert set(ids) == {0, 1, 3, 4, 5}
+        assert abs((ids.count(0) + ids.count(5)) / 1800 - 0.8) < 0.07
+        assert abs(ids.count(3) / 1800 - 2/3) < 0.07

@@ -268,12 +268,12 @@ class DistSparseGradOptimizer(abc.ABC):
             # devices and then copy the data to target device if needed.
             # Please note that the target device can be different from the
             # preferred device.
-            target_device = None
+            target_devices = {}
             backend = th.distributed.get_backend() if th.distributed.is_initialized() else ""
             if backend == "nccl":
                 preferred_device = th.device(f"cuda:{self._rank}")
             elif backend == "hccl":
-                preferred_device = th.device(f"npu:{self._rank}")
+                preferred_device = th.device("npu", th.npu.current_device())
             else:
                 preferred_device = th.device("cpu")
             local_indics = {emb.name: [] for emb in self._params}
@@ -289,8 +289,6 @@ class DistSparseGradOptimizer(abc.ABC):
                     if trace[1].grad is not None:
                         idics.append(trace[0])
                         grads.append(trace[1].grad.data)
-                    else:
-                        assert len(trace[0]) == 0
                 # If the sparse embedding is not used in the previous forward step
                 # The idx and grad will be empty, initialize them as empty tensors to
                 # avoid crashing the optimizer step logic.
@@ -317,12 +315,15 @@ class DistSparseGradOptimizer(abc.ABC):
                         device=preferred_device,
                     )
                 )
-                target_device = grads.device
+                target_devices[name] = grads.device
+                if backend == "hccl":
+                    idics = idics.to(preferred_device)
+                    grads = grads.to(preferred_device)
 
                 # will send grad to each corresponding trainer
                 if self._world_size > 1:
                     # get idx split from kvstore
-                    idx_split = kvstore.get_partid(emb.data_name, idics)
+                    idx_split = kvstore.get_partid(emb.data_name, idics).to(idics.device)
                     idx_split_size = []
                     idics_list = []
                     grad_list = []
@@ -425,6 +426,9 @@ class DistSparseGradOptimizer(abc.ABC):
                 name = emb.weight.name
                 idx = th.cat(local_indics[name], dim=0)
                 grad = th.cat(local_grads[name], dim=0)
+                target_device = target_devices[name]
+                if idx.numel() == 0:
+                    continue
                 self.update(
                     idx.to(target_device, non_blocking=True),
                     grad.to(target_device, non_blocking=True),
@@ -556,7 +560,8 @@ class SparseAdagrad(DistSparseGradOptimizer):
         grad_sum = grad_values * grad_values
 
         # update grad state
-        grad_state = self._state[emb.name][grad_indices].to(exec_dev)
+        state_idx = grad_indices.to(state_dev)
+        grad_state = self._state[emb.name][state_idx].to(exec_dev)
         grad_state += grad_sum
         grad_state_dst = grad_state.to(state_dev, non_blocking=True)
         if state_block:
@@ -574,14 +579,14 @@ class SparseAdagrad(DistSparseGradOptimizer):
             std_event.record()
             # wait for our transfers from exec_dev to state_dev to finish
             # before we can use them
-            update_event.wait()
-        self._state[emb.name][grad_indices] = grad_state_dst
+            update_event.synchronize()
+        self._state[emb.name][state_idx] = grad_state_dst
 
         if state_block:
             # wait for the transfer of std_values to finish before we
             # can use it
-            std_event.wait()
-        emb._tensor[grad_indices] -= tmp_dst
+            std_event.synchronize()
+        emb._tensor[state_idx] -= tmp_dst
 
 
 class SparseAdam(DistSparseGradOptimizer):
@@ -744,12 +749,12 @@ class SparseAdam(DistSparseGradOptimizer):
             std_event.record()
             # wait for our transfers from exec_dev to state_dev to finish
             # before we can use them
-            update_event.wait()
+            update_event.synchronize()
         state_mem[state_idx] = update_mem_dst
         state_power[state_idx] = update_power_dst
 
         if state_block:
             # wait for the transfer of std_values to finish before we
             # can use it
-            std_event.wait()
+            std_event.synchronize()
         emb._tensor[state_idx] -= std_values_dst

@@ -172,7 +172,7 @@ DGL_REGISTER_GLOBAL("transform._CAPI_DGLCompactGraphs")
 
       std::pair<std::vector<HeteroGraphPtr>, std::vector<IdArray>> result_pair;
 
-      ATEN_XPU_SWITCH_CUDA(
+      ATEN_XPU_SWITCH_CUDA_ASCEND(
           graphs[0]->Context().device_type, XPU, "CompactGraphs", {
             ATEN_ID_TYPE_SWITCH(graphs[0]->DataType(), IdType, {
               result_pair = CompactGraphs<XPU, IdType>(graphs, always_preserve);

@@ -79,6 +79,10 @@ def reshuffle_graph(g, node_part=None):
         The graph whose nodes and edges are reshuffled.
         The 1D tensor that indicates the partition IDs of the nodes in the reshuffled graph.
     """
+    if F.device_type(g.device) == "npu":
+        from . import _ascend_partition
+
+        return _ascend_partition.reshuffle_graph(g, node_part)
     # In this case, we don't need to reshuffle node IDs and edge IDs.
     if node_part is None:
         g.ndata["orig_id"] = F.arange(0, g.num_nodes())
@@ -174,6 +178,12 @@ def partition_graph_with_halo(g, node_part, extra_cached_hops, reshuffle=False):
         1D tensor that stores the mapping between the reshuffled edge IDs and
         the original edge IDs if 'reshuffle=True'. Otherwise, return None.
     """
+    if F.device_type(g.device) == "npu":
+        from . import _ascend_partition
+
+        return _ascend_partition.partition_graph_with_halo(
+            g, node_part, extra_cached_hops, reshuffle
+        )
     assert len(node_part) == g.num_nodes()
     if reshuffle:
         g, node_part = reshuffle_graph(g, node_part)
@@ -290,7 +300,10 @@ def metis_partition_assignment(
     To balance the node types, a user needs to pass a vector of N elements to indicate
     the type of each node. N is the number of nodes in the input graph.
 
-    After the partition assignment, we construct partitions.
+    On Ascend, the bundled METIS runs on the NPU's AI CPU and keeps its
+    working graph in device memory. The result is on the graph's device.
+    METIS uses heuristic tie-breaking, so partitions can vary across builds.
+    Recursive bisection supports the cut objective.
 
     Parameters
     ----------
@@ -317,6 +330,29 @@ def metis_partition_assignment(
         "k-way",
         "recursive",
     ), "'mode' can only be 'k-way' or 'recursive'"
+    if F.device_type(g.device) == "npu":
+        if objtype not in ("cut", "vol"):
+            raise ValueError("METIS objective must be 'cut' or 'vol'")
+        types = F.zeros((0,), F.int64, g.device)
+        type_count = 0
+        if balance_ntypes is not None:
+            labels = F.copy_to(F.tensor(balance_ntypes), g.device)
+            if F.shape(labels) != (g.num_nodes(),):
+                raise ValueError("balance_ntypes must have one label per node")
+            if g.num_nodes():
+                unique, inverse = F.unique(labels, return_inverse=True)
+                type_count = F.shape(unique)[0]
+                types = F.astype(inverse, F.int64)
+        part = _CAPI_DGLMetisPartitionAscend(
+            g._graph,
+            k,
+            F.to_dgl_nd(types),
+            type_count,
+            balance_edges,
+            mode == "recursive",
+            objtype == "vol",
+        )
+        return F.from_dgl_nd(part) if g.num_nodes() else None
     assert (
         g.idtype == F.int64
     ), "IdType of graph is required to be int64 for now."

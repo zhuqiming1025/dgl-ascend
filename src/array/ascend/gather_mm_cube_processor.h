@@ -204,7 +204,9 @@ private:
         AscendC::LocalTensor<float> a2Local = a2Queue.DeQue<float>();
         AscendC::LocalTensor<float> b2Local = b2Queue.DeQue<float>();
         AscendC::MmadParams mp;
-        mp.m = static_cast<uint16_t>(actualRows);
+        // For m=1, Mmad switches to a matrix-vector input layout. The gather
+        // stage packs ordinary tiled matrices; compute one unused padded row.
+        mp.m = static_cast<uint16_t>(actualRows == 1 ? 2 : actualRows);
         mp.n = static_cast<uint16_t>(nChunk);
         mp.k = static_cast<uint16_t>(kChunk);
         mp.cmatrixInitVal = initC;
@@ -455,7 +457,7 @@ private:
         AscendC::LocalTensor<float> a2Local = a2Queue.DeQue<float>();
         AscendC::LocalTensor<float> b2Local = b2Queue.DeQue<float>();
         AscendC::MmadParams mp;
-        mp.m = static_cast<uint16_t>(actualRowsK);
+        mp.m = static_cast<uint16_t>(actualRowsK == 1 ? 2 : actualRowsK);
         mp.n = static_cast<uint16_t>(nChunk);
         mp.k = static_cast<uint16_t>(kChunk);
         mp.cmatrixInitVal = initC;
