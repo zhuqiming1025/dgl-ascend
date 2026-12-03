@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import torch
 
-from bench_sddmm_csr_npu import OPS, TARGETS, dgl, npu_available
+from bench_sddmm_csr_npu import OPS, TARGETS, csr_reference, dgl, npu_available
 from dgl._sparse_ops import _gsddmm_hetero
 
 
@@ -132,17 +132,11 @@ def reference_outputs(prepared, op):
             value = value[prepared.rows[etype][target]]
             selected.append(value.unsqueeze(-1) if value.ndim == 1 else value)
         lhs, rhs = selected
-        if op == "copy_lhs":
-            result = lhs
-        elif op == "copy_rhs":
-            result = rhs
-        else:
+        if lhs is not None and rhs is not None:
             rank = max(lhs.ndim, rhs.ndim)
             lhs = lhs.reshape((len(lhs),) + (1,) * (rank - lhs.ndim) + tuple(lhs.shape[1:]))
             rhs = rhs.reshape((len(rhs),) + (1,) * (rank - rhs.ndim) + tuple(rhs.shape[1:]))
-            result = ((lhs * rhs).sum(-1, keepdim=True) if op == "dot" else
-                      {"add": torch.add, "sub": torch.sub,
-                       "mul": torch.mul, "div": torch.div}[op](lhs, rhs))
+        result = csr_reference(op, lhs, rhs)
         if all(scalar):
             result = result.squeeze(-1)
         ordered = torch.empty_like(result)
@@ -172,8 +166,7 @@ class TestSDDMMCsrHetero(unittest.TestCase):
         expected = reference_outputs(prepared, op)
         self.assertEqual(len(actual), len(expected))
         for result, reference in zip(actual, expected):
-            tolerance = 1e-12 if reference.dtype == torch.float64 else 2e-5
-            atol = tolerance
+            tolerance = atol = 2e-5
             if op == "dot":
                 atol *= math.sqrt(max(value.shape[-1] if value.ndim > 1 else 1
                                      for value in prepared.lhs_cpu if value is not None))

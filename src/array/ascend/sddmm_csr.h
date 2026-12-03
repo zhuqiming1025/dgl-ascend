@@ -33,7 +33,7 @@ struct SDDMMCsrTilingData {
     uint32_t featureTileSize;     // CPU 按 32B 对齐的特征 tile 容量，单位为元素。
     uint32_t tailFeatureStride;   // 最后一个特征 tile 的 32B 对齐 UB 行步长。
     uint32_t indexCacheEdges;     // indices/edge_map 缓存一次最多覆盖的边数。
-    uint32_t tempFeatureSize;  // 广播临时缓冲区每行的最大输入特征数。
+    uint32_t gatherFeatureSize;  // 广播临时缓冲区每行的最大输入特征数。
     uint32_t operation;
     uint32_t reduceSize;          // dot 沿最后一维归约，其余算子为 1。
 };

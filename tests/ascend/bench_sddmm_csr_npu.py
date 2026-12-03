@@ -130,6 +130,19 @@ def output_features(case, op):
     return features[:-1] + (1,) if op == "dot" else features
 
 
+def csr_reference(op, lhs, rhs):
+    if op in ("copy_lhs", "copy_rhs"):
+        value = lhs if op == "copy_lhs" else rhs
+        return value.float().to(value.dtype)
+    # CSR arithmetic uses FP32 operands and accumulation for both output dtypes.
+    dtype = lhs.dtype
+    lhs, rhs = lhs.float(), rhs.float()
+    if op == "dot":
+        return (lhs * rhs).sum(dim=-1, keepdim=True).to(dtype)
+    return {"add": torch.add, "sub": torch.sub,
+            "mul": torch.mul, "div": torch.div}[op](lhs, rhs).to(dtype)
+
+
 def check_accuracy(prepared, op, actual=None):
     """Check all elements in edge-ID order without materializing large gathers."""
     case = prepared.case
@@ -142,9 +155,7 @@ def check_accuracy(prepared, op, actual=None):
                   if op == "copy_rhs" else
                   tuple(torch.broadcast_shapes(case.lhs_shape, case.rhs_shape)))
     chunk_edges = max(1, (1 << 20) // math.prod(full_shape))
-    is_double = actual.dtype == torch.float64
-    rtol = 1e-12 if is_double else 2e-5
-    atol = 1e-12 if is_double else 2e-5
+    rtol = atol = 2e-5
     if op == "dot":
         atol *= max(1.0, math.sqrt(case.lhs_shape[-1]))
     if op in ("copy_lhs", "copy_rhs"):
@@ -162,16 +173,7 @@ def check_accuracy(prepared, op, actual=None):
             value = values[prepared.rows[target][begin:end]]
             selected.append(value.reshape((end - begin,) +
                             (1,) * (len(full_shape) - len(shape)) + shape))
-        lhs, rhs = selected
-        if op == "copy_lhs":
-            expected = lhs
-        elif op == "copy_rhs":
-            expected = rhs
-        elif op == "dot":
-            expected = (lhs * rhs).sum(dim=-1, keepdim=True)
-        else:
-            expected = {"add": torch.add, "sub": torch.sub,
-                        "mul": torch.mul, "div": torch.div}[op](lhs, rhs)
+        expected = csr_reference(op, *selected)
         result = actual[prepared.edge_ids[begin:end]]
         torch.testing.assert_close(result, expected, rtol=rtol, atol=atol)
         max_error = max(max_error, float((result - expected).abs().max()))

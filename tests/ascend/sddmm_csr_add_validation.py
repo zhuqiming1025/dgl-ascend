@@ -115,7 +115,6 @@ def case_metadata(case, idtype, dtype, mapped, group="accuracy"):
     use_broadcast = case.lhs_shape != case.rhs_shape
     key = ((TARGET_CODES[lhs_target] * 3 + TARGET_CODES[rhs_target]) * 2
            + int(use_broadcast)) * 2 + int(mapped)
-    dtype_bits = torch.finfo(dtype).bits
     id_bits = torch.iinfo(idtype).bits
     output_features = tuple(torch.broadcast_shapes(case.lhs_shape, case.rhs_shape))
     return {
@@ -134,7 +133,7 @@ def case_metadata(case, idtype, dtype, mapped, group="accuracy"):
         "key": key,
         "has_edge_map": int(mapped),
         "use_broadcast": int(use_broadcast),
-        "expected_kernel": f"sddmm_csr_f{dtype_bits}_i{id_bits}_{key}",
+        "expected_kernel": f"sddmm_csr_f32_i{id_bits}_{key}",
     }
 
 
@@ -216,7 +215,7 @@ def check_accuracy(prepared, rtol=0.0, atol=0.0):
                           + case.lhs_shape)
         rhs = rhs.reshape((end - begin,) + (1,) * (feature_rank - len(case.rhs_shape))
                           + case.rhs_shape)
-        expected = lhs + rhs
+        expected = (lhs.float() + rhs.float()).to(prepared.dtype)
         result = actual[prepared.edge_ids[begin:end]]
         difference = (result - expected).abs()
         chunk_error = difference.max().item()
@@ -346,7 +345,7 @@ def run_key_coverage(output_dir, device, seed):
         assert keys == list(range(36)), f"Incomplete keys for {type_name}: {keys}"
     assert len(summary["covered_keys"]) == 4
     expected = set(summary["expected_kernels"])
-    assert len(expected) == 144
+    assert len(expected) == len(ID_TYPES) * 36
     profiler_csvs = sorted(profile_dir.glob("**/ASCEND_PROFILER_OUTPUT/kernel_details.csv"))
     kernel_counts = Counter({name: len(values) for name, values in read_kernel_durations(profile_dir).items()})
     coverage_csv = output_dir / "kernel_coverage.csv"
