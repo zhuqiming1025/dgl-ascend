@@ -72,7 +72,8 @@ uint64_t Align32(uint64_t bytes) { return (bytes + 31) / 32 * 32; }
 uint64_t CalcRequiredBytes(const SDDMMCsrTilingData& tiling, uint64_t features, uint64_t edges, uint64_t element_bytes, uint64_t index_bytes) {
   const uint32_t source_count = (tiling.lhsTarget == 0) + (tiling.rhsTarget == 0);
   const bool has_source = source_count != 0;
-  const uint32_t source_rows = CacheSourceRows;
+  const bool is_dot = static_cast<SDDMMCsrOp>(tiling.operation) == SDDMMCsrOp::Dot;
+  const uint64_t source_rows = std::min<uint64_t>(TileSourceRowMaxCapacity, edges);
   const uint64_t max_input = std::max(tiling.lhsFeatureSize, tiling.rhsFeatureSize);
   const uint64_t elements_per_block = BlockBytes / element_bytes;
   const uint32_t reduce_size = tiling.reduceSize;
@@ -80,19 +81,17 @@ uint64_t CalcRequiredBytes(const SDDMMCsrTilingData& tiling, uint64_t features, 
   const uint64_t buffered_rows = has_source ? buffer_num * (source_count * source_rows + edges) : 2 * buffer_num * edges;
   uint64_t bytes = 8U * 1024U + index_bytes + buffered_rows * Align32(features * element_bytes);
   if (tiling.useBcast) {
-    // 用于暂存广播所需的输入特征行
-    const uint64_t temp_rows = std::max<uint64_t>(has_source ? source_rows : 0, edges);
-    // 两侧各保留一张当前特征块的偏移表，共用输入行暂存区。
-    bytes += temp_rows * Align32(std::min(max_input, features) * element_bytes) + 2 * Align32(features * sizeof(int64_t));
+    // 两侧各保留一张完整特征行的偏移表，共用输入行暂存区。
+    bytes += edges * Align32(max_input * element_bytes) + 2 * Align32(features * sizeof(int64_t));
   }
-  if (static_cast<SDDMMCsrOp>(tiling.operation) == SDDMMCsrOp::Dot) {
-    // 计算每条边规约后的元素个数
-    const uint64_t groups = (features + reduce_size - 1) / reduce_size + 1;
-    // 每个输入块预留一个中间值，再按数据块大小对齐，每次 32 字节规约
-    const uint64_t partial_count = (features + elements_per_block - 1) / elements_per_block;
-    const uint64_t partial_bytes = partial_count * element_bytes;
-    const uint64_t temp_row_bytes = (partial_bytes + BlockBytes - 1) / BlockBytes * BlockBytes;
-    bytes += buffer_num * edges * Align32(groups * element_bytes) + edges * temp_row_bytes;
+  if (is_dot) {
+    const uint64_t groups = tiling.outFeatureSize / reduce_size;
+    bytes += buffer_num * edges * Align32(groups * element_bytes);
+    // WholeReduceSum 超过一个 repeat 时，暂存每批的部分和。
+    if (reduce_size > DotReduceRepeatFloats && reduce_size % elements_per_block == 0 &&
+        features / elements_per_block <= 255) {
+      bytes += edges * Align32(features / elements_per_block * element_bytes);
+    }
   }
   return bytes;
 }
@@ -137,30 +136,23 @@ SDDMMCsrTilingData MakeTiling(SDDMMCsrOp operation, const BcastOff& bcast, const
   const uint64_t edges_per_core = (tiling.numEdges + tiling.blockNum - 1) / tiling.blockNum;
   // indices / edge_map 缓存一次最多覆盖的边数。
   tiling.indexCacheEdges = index_count == 0 ? 0 : std::max<uint64_t>(1, std::min<uint64_t>(edges_per_core, IndexCacheBytes / (index_count * id_bytes)));
-  const uint64_t index_bytes = index_count * Align32(tiling.indexCacheEdges * id_bytes) + (has_source ? CacheIndptr * id_bytes : 0);
-  const uint64_t max_input = std::max(tiling.lhsFeatureSize, tiling.rhsFeatureSize);
-  const uint64_t elements_per_block = BlockBytes / element_bytes;
-  // 统计一个 Tile 最多处理多少个特征元素
+  const uint64_t index_bytes = index_count * Align32(tiling.indexCacheEdges * id_bytes) + (has_source ? IndptrElementNumPerCopy * id_bytes : 0);
+  const uint64_t row_stride = Align32(uint64_t{tiling.outFeatureSize} * element_bytes) / element_bytes;
+  CHECK_LE(CalcRequiredBytes(tiling, row_stride, 1, element_bytes, index_bytes), ub_bytes)
+      << "Ascend SDDMMCsr cannot fit one complete feature row in UB"
+      << " (feature length " << tiling.outFeatureSize << ").";
+  tiling.featureRowStride = row_stride;
+  // 完整特征行的宽度固定，只搜索一个 tile 可处理的边数。
   uint64_t low = 1;
-  uint64_t high = (tiling.outFeatureSize + elements_per_block - 1) / elements_per_block;
+  uint64_t high = std::min<uint64_t>(SDDMMCsrMaxTileEdges, edges_per_core);
+  if (index_count != 0) high = std::min<uint64_t>(high, tiling.indexCacheEdges);
   while (low < high) {
     const uint64_t mid = (low + high + 1) / 2;
-    if (CalcRequiredBytes(tiling, mid * elements_per_block, 1, element_bytes, index_bytes) <= ub_bytes) low = mid;
-    else high = mid - 1;
-  }
-  tiling.featureTileSize = low * elements_per_block;
-  const uint64_t tail_features = tiling.outFeatureSize % tiling.featureTileSize;
-  tiling.tailFeatureStride = tail_features == 0 ? tiling.featureTileSize : Align32(tail_features * element_bytes) / element_bytes;
-  // 统计一个 Tile 最多处理多少条边
-  low = 1;
-  high = index_count == 0 ? SDDMMCsrMaxTileEdges : std::min<uint32_t>(SDDMMCsrMaxTileEdges, tiling.indexCacheEdges);
-  while (low < high) {
-    const uint64_t mid = (low + high + 1) / 2;
-    if (CalcRequiredBytes(tiling, tiling.featureTileSize, mid, element_bytes, index_bytes) <= ub_bytes) low = mid;
+    if (CalcRequiredBytes(tiling, row_stride, mid, element_bytes, index_bytes) <= ub_bytes) low = mid;
     else high = mid - 1;
   }
   tiling.tileEdges = low;
-  tiling.gatherFeatureSize = std::min<uint64_t>(max_input, tiling.featureTileSize);
+  tiling.sourceRowsPerTile = std::min(TileSourceRowMaxCapacity, tiling.tileEdges);
 
   return tiling;
 }

@@ -4,13 +4,14 @@
 #include <cstdint>
 
 // 每个 Tile 最多加载多少个源节点
-constexpr uint32_t CacheSourceRows = 32;
+constexpr uint32_t TileSourceRowMaxCapacity = 32;
 // 每次缓存的 CSR indptr 元素数，供 Host UB 估算和 kernel 共用。
-constexpr uint32_t CacheIndptr = 256;
+constexpr uint32_t IndptrElementNumPerCopy = 256;
 // 每个计算 tile 的边数上限；部分向量路径使用 uint8_t 重复次数，需不超过 255。
 constexpr uint32_t SDDMMCsrMaxTileEdges = 248;
 // UB 数据块大小及缓冲区对齐单位，单位为字节。
 constexpr uint32_t BlockBytes = 32;
+constexpr uint32_t DotReduceRepeatFloats = 64;
 // indices / edge_map 占用的最大空间
 constexpr uint32_t IndexCacheBytes = 16 * 1024;
 constexpr uint32_t BufferNum = 2;
@@ -23,6 +24,7 @@ struct SDDMMCsrTilingData {
     uint32_t rhsFeatureSize;
     uint32_t outFeatureSize;      // 每条边的逐元素计算长度；dot 为 out_len * reduce_size。
     uint32_t tileEdges;
+    uint32_t sourceRowsPerTile;   // 一个 tile 最多可加载的源节点行数。
     uint32_t lhsTarget;
     uint32_t rhsTarget;
     uint32_t blockNum;
@@ -30,10 +32,8 @@ struct SDDMMCsrTilingData {
     uint32_t hasLhsOffset;
     uint32_t hasRhsOffset;
     uint32_t useBcast;
-    uint32_t featureTileSize;     // CPU 按 32B 对齐的特征 tile 容量，单位为元素。
-    uint32_t tailFeatureStride;   // 最后一个特征 tile 的 32B 对齐 UB 行步长。
+    uint32_t featureRowStride;    // 完整特征行在 UB 中的 32B 对齐步长，单位为元素。
     uint32_t indexCacheEdges;     // indices/edge_map 缓存一次最多覆盖的边数。
-    uint32_t gatherFeatureSize;  // 广播临时缓冲区每行的最大输入特征数。
     uint32_t operation;
     uint32_t reduceSize;          // dot 沿最后一维归约，其余算子为 1。
 };

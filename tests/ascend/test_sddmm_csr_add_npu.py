@@ -120,15 +120,15 @@ class TestSDDMMCsrAdd(unittest.TestCase):
                     self.check_case(graph, rows, edge_ids, dtype,
                                     targets, ((width,), (width,)))
 
-    def test_feature_chunks(self):
-        # Both layouts exceed UB capacity and require several feature chunks.
+    def test_full_feature_rows(self):
+        counts = torch.tensor([0, 100, 0, 31, 0])
         for idtype, mapped, dtype, targets, shapes in itertools.product(
                 ID_TYPES, (False, True), FEATURE_TYPES,
                 (("u", "v"), ("v", "u"), ("u", "u"), ("e", "v")),
-                (((32771,), (32771,)), ((17, 1), (1, 257)))):
+                (((4099,), (4099,)), ((17, 1), (1, 257)))):
             with self.subTest(idtype=idtype, mapped=mapped, dtype=dtype,
                               targets=targets, shapes=shapes):
-                graph, rows, edge_ids = self.make_graph(idtype, mapped)
+                graph, rows, edge_ids = self.make_graph(idtype, mapped, counts)
                 self.check_case(graph, rows, edge_ids, dtype, targets, shapes)
 
     def test_index_and_row_cache_refills(self):

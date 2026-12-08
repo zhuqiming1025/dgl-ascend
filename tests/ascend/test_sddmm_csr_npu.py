@@ -90,17 +90,27 @@ class TestSDDMMCsr(unittest.TestCase):
                 with self.subTest(op=op, shapes=shapes, targets=targets, mapped=mapped):
                     self.check(self.prepare(targets, shapes, mapped=mapped, counts=counts), op)
 
-    def test_feature_and_reduction_chunks(self):
+    def test_full_feature_rows_across_edge_tiles(self):
+        counts = torch.tensor([0, 100, 0, 31, 0])
         for idtype, mapped, targets in itertools.product(
                 (torch.int32, torch.int64), (False, True),
                 (("u", "v"), ("v", "u"), ("u", "u"), ("e", "v"))):
-            prepared = self.prepare(targets, ((32771,), (32771,)), idtype, mapped)
+            prepared = self.prepare(targets, ((4099,), (4099,)), idtype, mapped,
+                                    counts=counts)
             for op in OPS:
                 with self.subTest(op=op, idtype=idtype, mapped=mapped, targets=targets):
                     self.check(prepared, op)
-            broadcast = self.prepare(targets, ((17, 1, 13), (1, 257, 13)), idtype, mapped)
+            broadcast = self.prepare(targets, ((5, 1, 13), (1, 17, 13)),
+                                     idtype, mapped, counts=counts)
             with self.subTest(op="dot", broadcast=True, idtype=idtype, mapped=mapped, targets=targets):
                 self.check(broadcast, "dot")
+
+    def test_feature_row_exceeds_ub(self):
+        prepared = self.prepare(("u", "u"), ((32771,), (32771,)), mapped=True)
+        for op in OPS:
+            with self.subTest(op=op):
+                with self.assertRaisesRegex(dgl.DGLError, "cannot fit one complete feature row in UB"):
+                    run_operator(prepared, op)
 
     def test_dot_packed_output_boundaries(self):
         # Single-head outputs need 4B writes even when adjacent cores share a
@@ -231,14 +241,13 @@ class TestSDDMMCsr(unittest.TestCase):
         type(self).checked_cases += 1
 
     def test_float64_dot_reduction_chunks(self):
-        prepared = self.prepare(("u", "v"), ((32771,), (32771,)),
+        prepared = self.prepare(("u", "v"), ((256,), (256,)),
                                 torch.int64, mapped=True, dtype=torch.float64)
         self.check(prepared, "dot")
 
-    def test_float64_dot_broadcast_chunks(self):
-        # Broadcast across feature tiles with partial reduction groups, and
-        # exercise group offsets that are already scalar offsets at width one.
-        layouts = (((17, 1, 13), (1, 257, 13)), ((1, 1), (129, 1)))
+    def test_float64_dot_broadcast_groups(self):
+        # Check complete reduction groups, including scalar offsets at width one.
+        layouts = (((5, 1, 13), (1, 17, 13)), ((1, 1), (129, 1)))
         configurations = ((("u", "v"), False), (("v", "u"), True),
                           (("e", "e"), False), (("e", "e"), True))
         for idtype, (targets, mapped), layout in itertools.product(
