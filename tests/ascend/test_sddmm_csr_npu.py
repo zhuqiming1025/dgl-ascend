@@ -11,7 +11,7 @@ import unittest
 import torch
 
 from bench_sddmm_csr_npu import (
-    Case, OPS, TARGETS, check_accuracy, dgl, npu_available,
+    Case, OPS, TARGETS, check_accuracy, csr_reference, dgl, npu_available,
     prepare_case, run_operator,
 )
 
@@ -77,17 +77,40 @@ class TestSDDMMCsr(unittest.TestCase):
             with self.subTest(idtype=idtype, mapped=mapped, targets=targets, shapes=layout):
                 self.check(self.prepare(targets, layout, idtype, mapped), "dot")
 
-    def test_feature_and_reduction_chunks(self):
+    def test_fp32_broadcast_across_entity_rows(self):
+        counts = torch.full((65,), 7)
+        # Exercise separate UB rows with padding and packed rows in the same tile.
+        for op, shapes in (
+            ("sub", ((3, 1), (1, 8))),
+            ("mul", ((8, 1), (8, 9))),
+            ("mul", ((1,), (17,))),
+            ("dot", ((1, 16), (8, 16))),
+        ):
+            for targets, mapped in ((("e", "v"), False), (("e", "v"), True), (("v", "u"), True)):
+                with self.subTest(op=op, shapes=shapes, targets=targets, mapped=mapped):
+                    self.check(self.prepare(targets, shapes, mapped=mapped, counts=counts), op)
+
+    def test_full_feature_rows_across_edge_tiles(self):
+        counts = torch.tensor([0, 100, 0, 31, 0])
         for idtype, mapped, targets in itertools.product(
                 (torch.int32, torch.int64), (False, True),
                 (("u", "v"), ("v", "u"), ("u", "u"), ("e", "v"))):
-            prepared = self.prepare(targets, ((32771,), (32771,)), idtype, mapped)
+            prepared = self.prepare(targets, ((4099,), (4099,)), idtype, mapped,
+                                    counts=counts)
             for op in OPS:
                 with self.subTest(op=op, idtype=idtype, mapped=mapped, targets=targets):
                     self.check(prepared, op)
-            broadcast = self.prepare(targets, ((17, 1, 13), (1, 257, 13)), idtype, mapped)
+            broadcast = self.prepare(targets, ((5, 1, 13), (1, 17, 13)),
+                                     idtype, mapped, counts=counts)
             with self.subTest(op="dot", broadcast=True, idtype=idtype, mapped=mapped, targets=targets):
                 self.check(broadcast, "dot")
+
+    def test_feature_row_exceeds_ub(self):
+        prepared = self.prepare(("u", "u"), ((32771,), (32771,)), mapped=True)
+        for op in OPS:
+            with self.subTest(op=op):
+                with self.assertRaisesRegex(dgl.DGLError, "cannot fit one complete feature row in UB"):
+                    run_operator(prepared, op)
 
     def test_dot_packed_output_boundaries(self):
         # Single-head outputs need 4B writes even when adjacent cores share a
@@ -121,19 +144,34 @@ class TestSDDMMCsr(unittest.TestCase):
                                         mapped, counts=counts)
                 self.check(prepared, "dot")
 
+    def test_dot_wide_rows(self):
+        # A batch of 248 results can end in the middle of a 249-group edge.
+        shape = (249, 8)
+        counts = torch.full((17,), 30)
+        self.check(self.prepare(("e", "e"), (shape, shape), counts=counts), "dot")
+
+        # The row stride exceeds the 8-bit repeat stride. Preserve the FP32
+        # addition order of the scalar fallback even for consecutive edges.
+        shape = (257, 8)
+        prepared = self.prepare(("e", "e"), (shape, shape))
+        products = prepared.lhs_cpu * prepared.rhs_cpu
+        expected = torch.zeros_like(products[..., 0])
+        for column in products.unbind(-1):
+            expected += column
+        actual = run_operator(prepared, "dot").cpu()
+        torch.testing.assert_close(actual, expected.unsqueeze(-1), rtol=0, atol=0)
+        type(self).checked_cases += 1
+
     def test_dot_scratch_alignment_boundaries(self):
-        # One partial sum per 32B input block makes each scratch row grow
-        # from 32B to 64B above 64 FP32 elements or 16 FP64 elements.
-        layouts = ((torch.float32, (63, 64, 65)),
-                   (torch.float64, (15, 16, 17)))
-        for dtype, widths in layouts:
-            for width, mapped, targets in itertools.product(
-                    widths, (False, True), (("e", "e"), ("v", "u"))):
-                with self.subTest(dtype=dtype, width=width, mapped=mapped,
-                                  targets=targets):
-                    prepared = self.prepare(targets, ((width,), (width,)),
-                                            torch.int64, mapped, dtype=dtype)
-                    self.check(prepared, "dot")
+        # Both dtypes reduce in FP32. The scratch row grows above 64 elements.
+        for dtype, width, mapped, targets in itertools.product(
+                (torch.float32, torch.float64), (63, 64, 65),
+                (False, True), (("e", "e"), ("v", "u"))):
+            with self.subTest(dtype=dtype, width=width, mapped=mapped,
+                              targets=targets):
+                prepared = self.prepare(targets, ((width,), (width,)),
+                                        torch.int64, mapped, dtype=dtype)
+                self.check(prepared, "dot")
 
     def test_float64(self):
         for idtype, mapped, targets in itertools.product(
@@ -174,10 +212,14 @@ class TestSDDMMCsr(unittest.TestCase):
             (0., 0.), (-0., 0.), (0., -0.), (-0., -0.),
             (tiny, 5e-324), (5e-324, 2.), (tiny, math.nextafter(tiny, 0.)),
             (math.nextafter(1., 2.), 1.), (1., math.nextafter(1., 2.)),
+            (16777217., -16777217.),
             (maximum, maximum), (maximum, 2.), (1., 0.), (-1., 0.),
             (float("inf"), float("inf")), (float("inf"), -float("inf")),
             (float("nan"), 1.), (1., float("nan")),
         ], dtype=torch.float64)
+        # Exercise signaling and quiet NaNs through the FP32 casts.
+        pairs.view(torch.int64)[-2, 0] = 0x7FF0000000000042
+        pairs.view(torch.int64)[-1, 1] = 0x7FF8000000000019
         for idtype, mapped, targets in itertools.product(
                 (torch.int32, torch.int64), (False, True), (("u", "v"), ("v", "u"))):
             prepared = self.prepare(targets, ((len(pairs),), (len(pairs),)),
@@ -186,29 +228,37 @@ class TestSDDMMCsr(unittest.TestCase):
             prepared.rhs_cpu = pairs[:, 1].repeat(len(prepared.rhs_cpu), 1)
             prepared.lhs_npu = prepared.lhs_cpu.to(self.device)
             prepared.rhs_npu = prepared.rhs_cpu.to(self.device)
-            for op in ("sub", "mul", "div", "copy_lhs", "copy_rhs"):
+            for op in ("add", "sub", "mul", "div", "copy_lhs", "copy_rhs"):
                 with self.subTest(op=op, idtype=idtype, mapped=mapped, targets=targets):
-                    expected = (pairs[:, 0] if op == "copy_lhs" else
-                                pairs[:, 1] if op == "copy_rhs" else
-                                {"sub": torch.sub, "mul": torch.mul, "div": torch.div}[op](
-                                    pairs[:, 0], pairs[:, 1]))
+                    expected = csr_reference(op, pairs[:, 0], pairs[:, 1])
                     expected = expected.repeat(prepared.case.graph[2], 1)
                     actual = run_operator(prepared, op).cpu()
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
-                    finite = ~torch.isnan(expected)
-                    self.assertTrue(torch.equal(actual.view(torch.int64)[finite],
-                                                expected.view(torch.int64)[finite]))
+                    non_nan = ~torch.isnan(expected)
+                    self.assertTrue(torch.equal(actual.view(torch.int64)[non_nan],
+                                                expected.view(torch.int64)[non_nan]))
                     type(self).checked_cases += 1
 
+    def test_float64_dot_rounds_inputs_before_multiply(self):
+        prepared = self.prepare(("u", "v"), ((2,), (2,)), dtype=torch.float64)
+        left = torch.tensor([16777217., 16777216.], dtype=torch.float64)
+        right = torch.tensor([1., -1.], dtype=torch.float64)
+        prepared.lhs_npu = left.repeat(len(prepared.lhs_cpu), 1).to(self.device)
+        prepared.rhs_npu = right.repeat(len(prepared.rhs_cpu), 1).to(self.device)
+        actual = run_operator(prepared, "dot").cpu()
+        # The distinct FP64 inputs round to the same FP32 value and cancel.
+        expected = torch.zeros((prepared.case.graph[2], 1), dtype=torch.float64)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        type(self).checked_cases += 1
+
     def test_float64_dot_reduction_chunks(self):
-        prepared = self.prepare(("u", "v"), ((32771,), (32771,)),
+        prepared = self.prepare(("u", "v"), ((256,), (256,)),
                                 torch.int64, mapped=True, dtype=torch.float64)
         self.check(prepared, "dot")
 
-    def test_float64_dot_broadcast_chunks(self):
-        # Broadcast across feature tiles with partial reduction groups, and
-        # exercise group offsets that are already scalar offsets at width one.
-        layouts = (((17, 1, 13), (1, 257, 13)), ((1, 1), (129, 1)))
+    def test_float64_dot_broadcast_groups(self):
+        # Check complete reduction groups, including scalar offsets at width one.
+        layouts = (((5, 1, 13), (1, 17, 13)), ((1, 1), (129, 1)))
         configurations = ((("u", "v"), False), (("v", "u"), True),
                           (("e", "e"), False), (("e", "e"), True))
         for idtype, (targets, mapped), layout in itertools.product(
@@ -228,7 +278,7 @@ class TestSDDMMCsr(unittest.TestCase):
             prepared.lhs_npu = pairs[:, :1].contiguous().to(self.device)
             prepared.rhs_npu = pairs[:, 1:].contiguous().to(self.device)
             with self.subTest(dtype=dtype):
-                expected = (pairs[:, :1] * pairs[:, 1:]).sum(-1, keepdim=True)
+                expected = csr_reference("dot", pairs[:, :1], pairs[:, 1:])
                 actual = run_operator(prepared, "dot").cpu()
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                 self.assertTrue(torch.equal(torch.signbit(actual), torch.signbit(expected)))

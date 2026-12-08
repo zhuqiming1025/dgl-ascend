@@ -77,7 +77,7 @@ class TestSDDMMCsrAdd(unittest.TestCase):
         rank = max(value.ndim for value in selected)
         selected = [value.reshape((len(edge_ids),) + (1,) * (rank - value.ndim)
                                   + tuple(value.shape[1:])) for value in selected]
-        sums = selected[0] + selected[1]
+        sums = (selected[0].float() + selected[1].float()).to(dtype)
         expected = torch.empty_like(sums)
         expected[edge_ids] = sums
         actual = dgl.ops.gsddmm(
@@ -120,15 +120,15 @@ class TestSDDMMCsrAdd(unittest.TestCase):
                     self.check_case(graph, rows, edge_ids, dtype,
                                     targets, ((width,), (width,)))
 
-    def test_feature_chunks(self):
-        # Both layouts exceed UB capacity and require several feature chunks.
+    def test_full_feature_rows(self):
+        counts = torch.tensor([0, 100, 0, 31, 0])
         for idtype, mapped, dtype, targets, shapes in itertools.product(
                 ID_TYPES, (False, True), FEATURE_TYPES,
                 (("u", "v"), ("v", "u"), ("u", "u"), ("e", "v")),
-                (((32771,), (32771,)), ((17, 1), (1, 257)))):
+                (((4099,), (4099,)), ((17, 1), (1, 257)))):
             with self.subTest(idtype=idtype, mapped=mapped, dtype=dtype,
                               targets=targets, shapes=shapes):
-                graph, rows, edge_ids = self.make_graph(idtype, mapped)
+                graph, rows, edge_ids = self.make_graph(idtype, mapped, counts)
                 self.check_case(graph, rows, edge_ids, dtype, targets, shapes)
 
     def test_index_and_row_cache_refills(self):
@@ -190,21 +190,17 @@ class TestSDDMMCsrAdd(unittest.TestCase):
         rhs = torch.tensor([0., -0., 0., -tiny, 5e-324, 2. ** -53, 1.,
                             float("inf"), 1., float("nan"), float("nan")],
                            dtype=torch.float64)
-        next_one = math.nextafter(1., 2.)
         below_tiny = math.nextafter(tiny, 0.)
         maximum = torch.finfo(torch.float64).max
         boundary_pairs = torch.tensor([
-            # Cancellation requires large normalization shifts in both orders.
-            (next_one, -1.), (1., -next_one),
-            (1., -math.nextafter(1., 0.)),
-            # Subnormal results and the transition to the smallest normal value.
+            # The FP64 operands round to matching FP32 magnitudes.
+            (16777217., -16777216.), (16777216., -16777217.),
+            # FP64 subnormals round to signed zero.
             (tiny, -below_tiny), (below_tiny, -tiny),
             (below_tiny, 5e-324), (tiny, -5e-324),
-            # Halfway rounding with even and odd low bits, and a significand carry.
-            (1., 2. ** -53), (next_one, 2. ** -53),
-            (math.nextafter(2., 0.), 2. ** -53),
-            (1., 2. ** -54),
-            # Overflow and exact cancellation at the largest finite magnitude.
+            # Halfway rounding in the FP32 add, with even and odd low bits.
+            (1., 2. ** -24), (1. + 2. ** -23, 2. ** -24),
+            # FP64 values outside the FP32 range narrow to infinities.
             (maximum, maximum), (-maximum, -maximum), (maximum, -maximum),
         ], dtype=torch.float64)
         lhs = torch.cat((lhs, boundary_pairs[:, 0]))
@@ -218,7 +214,7 @@ class TestSDDMMCsrAdd(unittest.TestCase):
             actual = dgl.ops.gsddmm(
                 graph, "add", left.to(self.device), right.to(self.device),
                 lhs_target=targets[0], rhs_target=targets[1]).cpu()
-            expected = (lhs + rhs).repeat(graph.num_edges(), 1)
+            expected = (lhs.float() + rhs.float()).double().repeat(graph.num_edges(), 1)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
             finite = ~torch.isnan(expected)
             self.assertTrue(torch.equal(actual.view(torch.int64)[finite],

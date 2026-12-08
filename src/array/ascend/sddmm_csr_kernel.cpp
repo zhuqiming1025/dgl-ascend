@@ -6,11 +6,8 @@ namespace ft = dgl::ascend::feature;
 #include "sddmm_csr.h"
 #undef DGL_SDDMM_CSR_DEVICE
 
-#include "fp64_arithmetic.h"
-
-template <typename T, typename IdType, uint32_t InputLhsTarget, uint32_t InputRhsTarget, bool UseBroadcast, bool HasEdgeMap>
+template <typename IdType, uint32_t InputLhsTarget, uint32_t InputRhsTarget, bool UseBroadcast, bool HasEdgeMap>
 class SDDMMCsrKernel {
-    static constexpr bool IsFp32 = sizeof(T) == sizeof(float);
     // InputLhs/InputRhs 对应原始输入；内部 lhs/rhs 将源节点操作数优先放到 lhs 槽。
     // 例如 v+u 内部按 u+v 执行，特征、target 和 offset 必须一起交换。
     static constexpr bool SwapInputsHs = InputRhsTarget == 0 && InputLhsTarget != 0;
@@ -19,211 +16,176 @@ class SDDMMCsrKernel {
     static constexpr bool HasSourceOperand = LhsTarget == 0;
     static constexpr bool BothOperandsUseSource = LhsTarget == 0 && RhsTarget == 0;
     static constexpr bool HasDestinationOperand = InputLhsTarget == 2 || InputRhsTarget == 2;
-    static constexpr uint32_t MaxSourceRowsPerTile = CacheSourceRows;
-    static constexpr uint32_t BufferCount = BufferNum;
-    static constexpr uint32_t IndptrCacheEntryCount = CacheIndptr;
-
-    struct BroadcastPlan {
-        uint64_t minInputOffset = 0;    // 当前特征块引用的最小输入元素下标。
-        uint32_t inputSpan = 0;         // 最大下标 - 最小下标 + 1，单位为元素。
-        uint32_t tempRowStride = 0;  // inputSpan 32字节对齐后的值，offsets 每行对齐后的跨度，单位为元素。
-        bool isIdentity = true;         // 是否为恒等映射，输入下标与输出特征位置一致，可直接连续搬运。
-        bool fitsTemp = true;        // inputSpan 是否落在临时广播缓冲区单行可容纳的特征元素数量（inputSpan <=tempFeatureCapacity_（广播 temp 每行的最大输入特征数））。
-    };
 
 public:
     __aicore__ inline void Run(AscendC::TPipe &pipe, GM_ADDR indptr, GM_ADDR indices, GM_ADDR inputLhs, GM_ADDR inputRhs, GM_ADDR edgeMap, GM_ADDR inputLhsOffset, GM_ADDR inputRhsOffset, GM_ADDR out, const SDDMMCsrTilingData &tiling)
     {
         numRows_ = tiling.numRows;
-        edgeBegin_ = tiling.numEdges * AscendC::GetBlockIdx() / tiling.blockNum;
-        edgeEnd_ = tiling.numEdges * (AscendC::GetBlockIdx() + 1) / tiling.blockNum;
-        if (edgeBegin_ >= edgeEnd_ || tiling.numEdges == 0) return;
+        blockEdgeBegin_ = tiling.numEdges * AscendC::GetBlockIdx() / tiling.blockNum;
+        blockEdgeEnd_ = tiling.numEdges * (AscendC::GetBlockIdx() + 1) / tiling.blockNum;
+        if (blockEdgeBegin_ >= blockEdgeEnd_ || tiling.numEdges == 0) return;
 
         operation_ = static_cast<SDDMMCsrOp>(tiling.operation);
-        reduceSize_ = tiling.reduceSize;
-        tileEdges_ = tiling.tileEdges;
-        tileFeatureSize_ = tiling.featureTileSize;
-        outFeatureSize_ = tiling.outFeatureSize;
-        lhsFeatureSize_ = SwapInputsHs ? tiling.rhsFeatureSize : tiling.lhsFeatureSize;
-        rhsFeatureSize_ = SwapInputsHs ? tiling.lhsFeatureSize : tiling.rhsFeatureSize;
-        hasLhsOffset_ = SwapInputsHs ? tiling.hasRhsOffset != 0 : tiling.hasLhsOffset != 0;
-        hasRhsOffset_ = SwapInputsHs ? tiling.hasLhsOffset != 0 : tiling.hasRhsOffset != 0;
-        indexCacheEdges_ = tiling.indexCacheEdges;
-        tempFeatureCapacity_ = tiling.tempFeatureSize;  // Gather 临时缓冲区单行可以容纳的特征元素
-        lhsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(SwapInputsHs ? inputRhs : inputLhs));
-        rhsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(SwapInputsHs ? inputLhs : inputRhs));
-        outGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(out));
-
+        dotReduceLength_ = tiling.reduceSize;
+        tileEdgeNum_ = tiling.tileEdges;
+        sourceRowsPerTile_ = tiling.sourceRowsPerTile;
+        localFeatureStride_ = tiling.featureRowStride;
+        outFeatureLength_ = tiling.outFeatureSize;
+        lhsFeatureLength_ = SwapInputsHs ? tiling.rhsFeatureSize : tiling.lhsFeatureSize;
+        rhsFeatureLength_ = SwapInputsHs ? tiling.lhsFeatureSize : tiling.rhsFeatureSize;
+        tileEdgeIndexCapacity_ = tiling.indexCacheEdges;  // indices/edgeMap 临时缓冲区可以容纳的边数
+        lhsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(SwapInputsHs ? inputRhs : inputLhs));
+        rhsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(SwapInputsHs ? inputLhs : inputRhs));
+        outGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(out));
         outGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        if constexpr (HasSourceOperand) indptrGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdType *>(indptr));
-        if constexpr (HasDestinationOperand) indicesGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdType *>(indices));
-        if constexpr (HasEdgeMap) edgeMapGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdType *>(edgeMap));
-        if constexpr (UseBroadcast) {
-            if (hasLhsOffset_) lhsOffsetsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(SwapInputsHs ? inputRhsOffset : inputLhsOffset));
-            if (hasRhsOffset_) rhsOffsetsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(SwapInputsHs ? inputLhsOffset : inputRhsOffset));
-        }
+        const bool hasLhsOffset = SwapInputsHs ? tiling.hasRhsOffset : tiling.hasLhsOffset;
+        const bool hasRhsOffset = SwapInputsHs ? tiling.hasLhsOffset : tiling.hasRhsOffset;
 
-        lhsSlotElements_ = (HasSourceOperand ? MaxSourceRowsPerTile : tileEdges_) * tileFeatureSize_;
-        rhsSlotElements_ = (tileEdges_ + (BothOperandsUseSource ? MaxSourceRowsPerTile : 0)) * tileFeatureSize_;
-        pipe.InitBuffer(lhsBuf_, BufferCount * lhsSlotElements_ * sizeof(T) + 32);
-        pipe.InitBuffer(rhsBuf_, BufferCount * rhsSlotElements_ * sizeof(T));
-        lhsLocal_ = lhsBuf_.Get<T>();
-        rhsLocal_ = rhsBuf_.Get<T>();
         if constexpr (HasSourceOperand) {
-            pipe.InitBuffer(indptrBuf_, IndptrCacheEntryCount * sizeof(IdType));
+            indptrGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdType *>(indptr));
+            pipe.InitBuffer(indptrBuf_, IndptrElementNumPerCopy * sizeof(IdType));
             indptrLocal_ = indptrBuf_.Get<IdType>();
         }
         if constexpr (HasDestinationOperand) {
-            pipe.InitBuffer(indicesBuf_, Align32(indexCacheEdges_ * sizeof(IdType)));
+            indicesGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdType *>(indices));
+            pipe.InitBuffer(indicesBuf_, Align32(tileEdgeIndexCapacity_ * sizeof(IdType)));
             indicesLocal_ = indicesBuf_.Get<IdType>();
         }
         if constexpr (HasEdgeMap) {
-            pipe.InitBuffer(edgeMapBuf_, Align32(indexCacheEdges_ * sizeof(IdType)));
+            edgeMapGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdType *>(edgeMap));
+            pipe.InitBuffer(edgeMapBuf_, Align32(tileEdgeIndexCapacity_ * sizeof(IdType)));
             edgeMapLocal_ = edgeMapBuf_.Get<IdType>();
         }
         if constexpr (UseBroadcast) {
-            const uint32_t tempRowCount = HasSourceOperand && MaxSourceRowsPerTile > tileEdges_ ? MaxSourceRowsPerTile : tileEdges_;
-            pipe.InitBuffer(broadcastTempBuf_, tempRowCount * AlignedFeature(tempFeatureCapacity_) * sizeof(T));
-            pipe.InitBuffer(lhsOffsetBuf_, tileFeatureSize_ * sizeof(int64_t));
-            pipe.InitBuffer(rhsOffsetBuf_, tileFeatureSize_ * sizeof(int64_t));
-        }
-
-        if (IsDot()) {
-            dotOutElementsPerTile_ = tileEdges_ * AlignedFeature((tileFeatureSize_ - 1) / reduceSize_ + 2);
-            pipe.InitBuffer(dotOutBuf_, BufferCount * dotOutElementsPerTile_ * sizeof(T));
-            const uint64_t elementsPerBlock = BlockBytes / sizeof(T);
-            const uint64_t partialCount = (tileFeatureSize_ + elementsPerBlock - 1) / elementsPerBlock;
-            const uint64_t partialBytes = partialCount * sizeof(T);
-            const uint32_t tempRowBytes = (partialBytes + BlockBytes - 1) / BlockBytes * BlockBytes;
-            pipe.InitBuffer(dotTempBuf_, tileEdges_ * tempRowBytes);
+            if (hasLhsOffset) lhsOffsetsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(SwapInputsHs ? inputRhsOffset : inputLhsOffset));
+            if (hasRhsOffset) rhsOffsetsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(SwapInputsHs ? inputLhsOffset : inputRhsOffset));
         }
 
         InitEvents(pipe);
 
-        uint64_t initialSourceRow = 0;
+        // 查找起始边对应的源节点行号
+        uint64_t sourceRowBegin = 0;
         if constexpr (HasSourceOperand) {
             uint64_t low = 0, high = numRows_;
             while (low < high) {
                 const uint64_t mid = (low + high + 1) / 2;
-                if (static_cast<uint64_t>(indptrGm_.GetValue(mid)) <= edgeBegin_) low = mid;
+                if (static_cast<uint64_t>(indptrGm_.GetValue(mid)) <= blockEdgeBegin_) low = mid;
                 else high = mid - 1;
             }
-            initialSourceRow = low;
+            sourceRowBegin = low;
         }
 
-        // 首先对特征进行划分
-        for (uint64_t featureIndex = 0; featureIndex < outFeatureSize_; featureIndex += tileFeatureSize_) {
-            featureBegin_ = static_cast<uint32_t>(featureIndex);
-            // 对列划分后一行有 featureCount_ 个元素
-            featureCount_ = outFeatureSize_ - featureBegin_ < tileFeatureSize_ ? outFeatureSize_ - featureBegin_ : tileFeatureSize_;
-            localFeatureStride_ = featureCount_ == tileFeatureSize_ ? tileFeatureSize_ : tiling.tailFeatureStride;
-            // 对于每一个 Tile 准备一个 BroadcastPlan , 用来判断使用标量广播还是 Gather 广播，Gather 广播需要将 offsets 所涉及的源特征搬入 UB
-            if constexpr (UseBroadcast) {
-                lhsBroadcastPlan_ = PrepareBroadcastPlan(lhsOffsetsGm_, lhsOffsetBuf_, hasLhsOffset_, lhsFeatureSize_);
-                rhsBroadcastPlan_ = PrepareBroadcastPlan(rhsOffsetsGm_, rhsOffsetBuf_, hasRhsOffset_, rhsFeatureSize_);
+        if (OperationIsDot()) {
+            dotFeatureCount_ = outFeatureLength_ / dotReduceLength_;
+            dotFeatureStride_ = AlignedFeature(dotFeatureCount_);
+            // 向量路径的行起点须按块对齐，repeat 步长以块为单位、占 8 位。
+            if (dotReduceLength_ % FloatsPerBlock != 0 || localFeatureStride_ / FloatsPerBlock > 255 || dotFeatureStride_ / FloatsPerBlock > 255) {
+                dotReduction_ = DotReduction::Scalar;
+            } else if (!HasEdgeMap) {
+                // 完整行可按 CSR 顺序连续写回，一次归约相邻边中的多个组。
+                dotReduction_ = DotReduction::Packed;
+                dotFeatureStride_ = dotFeatureCount_;
+            } else {
+                dotReduction_ = DotReduction::Strided;
             }
-            // 无广播的源节点路径中，每个特征块只设置一次向量 mask，尾块也按实际宽度设置。
-            if constexpr (IsFp32 && HasSourceOperand && !UseBroadcast) {
-                AscendC::SetMaskNorm();
-                AscendC::SetVectorMask<T>(static_cast<int32_t>(featureCount_ < 64 ? featureCount_ : 64));
-            }
-            for (uint32_t bufferIndex = 0; bufferIndex < BufferCount; ++bufferIndex) SetForBuffer(bufferIndex);
-            uint64_t sourceRow = initialSourceRow;
-            uint32_t tileIndex = 0;
-            // 对边进行遍历
-            for (uint64_t csrEdge = edgeBegin_; csrEdge < edgeEnd_; ++tileIndex) {
-                CopyIndices(csrEdge);
-                // tileEdgeCount 不能超过当前核处理的边界
-                uint32_t tileEdgeCount = static_cast<uint32_t>(Min(edgeEnd_ - csrEdge, tileEdges_));  
-                // tileEdgeCount 不能超过搬运边的边界
-                if constexpr (HasDestinationOperand || HasEdgeMap) tileEdgeCount = static_cast<uint32_t>(Min(tileEdgeCount, edgeCacheEnd_ - csrEdge));  
-                uint64_t tileSourceRowBegin = sourceRow;
-                uint32_t sourceRowCount = 0;
-                // 统计每个源节点要计算多少条边
-                uint32_t sourceSegmentEnds[MaxSourceRowsPerTile];
-                if constexpr (HasSourceOperand) {
-                    // 获得 indptr[u+1]
-                    while (GetSourceRowEdgeEnd(tileSourceRowBegin) <= csrEdge) ++tileSourceRowBegin;
-                    const uint64_t tileSourceRowEnd = Min(numRows_ - 1, tileSourceRowBegin + MaxSourceRowsPerTile - 1);
-                    tileEdgeCount = static_cast<uint32_t>(Min(tileEdgeCount, GetSourceRowEdgeEnd(tileSourceRowEnd) - csrEdge));
-                    uint64_t rowEnd;
-                    do {
-                        rowEnd = GetSourceRowEdgeEnd(tileSourceRowBegin + sourceRowCount);
-                        sourceSegmentEnds[sourceRowCount++] = static_cast<uint32_t>(Min(rowEnd, csrEdge + tileEdgeCount) - csrEdge);
-                    } while (rowEnd < csrEdge + tileEdgeCount);
-                    sourceRow = tileSourceRowBegin + sourceRowCount - 1 + (rowEnd == csrEdge + tileEdgeCount ? 1 : 0);
-                }
-                const uint32_t bufferSlot = tileIndex % BufferCount;
-                WaitForBuffer(bufferSlot);
-                auto lhsTile = lhsLocal_[bufferSlot * lhsSlotElements_];
-                auto rhsTile = rhsLocal_[bufferSlot * rhsSlotElements_];
-                const uint32_t outputLocalOffset = BothOperandsUseSource ? MaxSourceRowsPerTile * localFeatureStride_ : 0;
-                if (!IsCopy()) CopyOperand<LhsTarget>(lhsTile, lhsGm_, lhsFeatureSize_, lhsOffsetBuf_, lhsBroadcastPlan_, csrEdge, tileEdgeCount, tileSourceRowBegin, sourceRowCount);
-                CopyOperand<RhsTarget>(rhsTile, rhsGm_, rhsFeatureSize_, rhsOffsetBuf_, rhsBroadcastPlan_, csrEdge, tileEdgeCount, tileSourceRowBegin, sourceRowCount);
-                if constexpr (IsFp32) {
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVectorEvents_[bufferSlot]);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVectorEvents_[bufferSlot]);
-                    if constexpr (UseBroadcast) {
-                        AscendC::SetFlag<AscendC::HardEvent::S_V>(scalarToVectorInputsEvent_);
-                        AscendC::WaitFlag<AscendC::HardEvent::S_V>(scalarToVectorInputsEvent_);
-                    }
-                } else {
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarEvents_[bufferSlot]);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarEvents_[bufferSlot]);
-                }
-                // 输出会直接放在 rhsTile 里面
-                auto outTile = rhsTile[outputLocalOffset];
-                if constexpr (HasSourceOperand) {
-                    uint32_t segmentBegin = 0;
-                    // 依次对每个源节点进行计算
-                    for (uint32_t sourceRowIndex = 0; sourceRowIndex < sourceRowCount; ++sourceRowIndex) {
-                        const uint32_t segmentEnd = sourceSegmentEnds[sourceRowIndex];
-                        if (segmentEnd != segmentBegin) {
-                            auto lhsSegment = lhsTile[sourceRowIndex * localFeatureStride_];
-                            auto rhsSegment = rhsTile[BothOperandsUseSource ? sourceRowIndex * localFeatureStride_ : segmentBegin * localFeatureStride_];
-                            ComputeTile(outTile[segmentBegin * localFeatureStride_], lhsSegment, rhsSegment, segmentEnd - segmentBegin);
-                        }
-                        segmentBegin = segmentEnd;
-                    }
-                } else {
-                    ComputeTile(outTile, lhsTile, rhsTile, tileEdgeCount);
-                }
-                auto resultTile = outTile;
-                if (IsDot()) {
-                    resultTile = dotOutBuf_.Get<T>()[bufferSlot * dotOutElementsPerTile_];
-                    ReduceDot(resultTile, outTile, csrEdge, tileEdgeCount);
-                }
-                if constexpr (IsFp32) {
-                    if (IsDot() && dotScalarOutput_) {
-                        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(dotScalarToMte3Event_);
-                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(dotScalarToMte3Event_);
-                    } else {
-                        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vectorToMte3Events_[bufferSlot]);
-                        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vectorToMte3Events_[bufferSlot]);
-                    }
-                } else {
-                    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(scalarToMte3Events_[bufferSlot]);
-                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(scalarToMte3Events_[bufferSlot]);
-                }
-                if (IsDot()) CopyOutDot(resultTile, csrEdge, tileEdgeCount);
-                else CopyOut(resultTile, csrEdge, tileEdgeCount);
-                SetForBuffer(bufferSlot);
-                csrEdge += tileEdgeCount;
-            }
-            for (uint32_t bufferIndex = 0; bufferIndex < BufferCount; ++bufferIndex)
-                WaitForBuffer(bufferIndex);
-            if (IsDot() && featureIndex + tileFeatureSize_ < outFeatureSize_) {
-                // A reduction spanning two feature tiles reads its previous partial.
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(dotMte3ToScalarEvent_);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(dotMte3ToScalarEvent_);
-            }
-            if constexpr (IsFp32 && !UseBroadcast) {
-                if (featureIndex + tileFeatureSize_ < outFeatureSize_) {
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarFeatureDrainEvent_);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarFeatureDrainEvent_);
-                }
+            dotOutElementsPerTile_ = tileEdgeNum_ * AlignedFeature(dotFeatureCount_);
+            pipe.InitBuffer(dotOutBuf_, BufferNum * dotOutElementsPerTile_ * sizeof(float));
+            if (dotReduction_ != DotReduction::Scalar && dotReduceLength_ > DotReduceRepeatFloats) {
+                const uint32_t tempRowBytes = Align32((localFeatureStride_ / FloatsPerBlock) * sizeof(float));
+                pipe.InitBuffer(dotTempBuf_, tileEdgeNum_ * tempRowBytes);
             }
         }
+
+        lhsTileElements_ = (HasSourceOperand ? sourceRowsPerTile_ : tileEdgeNum_) * localFeatureStride_;
+        rhsTileElements_ = (tileEdgeNum_ + (BothOperandsUseSource ? sourceRowsPerTile_ : 0)) * localFeatureStride_;
+        pipe.InitBuffer(lhsBuf_, BufferNum * lhsTileElements_ * sizeof(float) + 32);
+        pipe.InitBuffer(rhsBuf_, BufferNum * rhsTileElements_ * sizeof(float));
+        lhsLocal_ = lhsBuf_.Get<float>();
+        rhsLocal_ = rhsBuf_.Get<float>();
+        if constexpr (UseBroadcast) {
+            const uint32_t inputStride = AlignedFeature(lhsFeatureLength_ > rhsFeatureLength_ ? lhsFeatureLength_ : rhsFeatureLength_);
+            // 广播的数据对象
+            pipe.InitBuffer(broadcastTempBuf_, tileEdgeNum_ * inputStride * sizeof(float));
+            // 左右操作数的偏移量
+            pipe.InitBuffer(lhsOffsetBuf_, localFeatureStride_ * sizeof(int64_t));
+            pipe.InitBuffer(rhsOffsetBuf_, localFeatureStride_ * sizeof(int64_t));
+        }
+
+        const bool lhsNeedsGather = PrepareGatherOffsetsIfNeeded(hasLhsOffset, lhsFeatureLength_, lhsOffsetsGm_, lhsOffsetBuf_);
+        const bool rhsNeedsGather = PrepareGatherOffsetsIfNeeded(hasRhsOffset, rhsFeatureLength_, rhsOffsetsGm_, rhsOffsetBuf_);
+        for (uint32_t bufferIndex = 0; bufferIndex < BufferNum; ++bufferIndex) SetForBuffer(bufferIndex);
+        uint64_t sourceRow = sourceRowBegin;
+        uint32_t tileIndex = 0;
+        // 对边进行遍历
+        for (uint64_t edgeIndex = blockEdgeBegin_; edgeIndex < blockEdgeEnd_; ++tileIndex) {
+            CopyIndices(edgeIndex);
+            // tileEdgeCount 不能超过当前核处理的边界
+            uint32_t tileEdgeCount = static_cast<uint32_t>(Min(blockEdgeEnd_ - edgeIndex, tileEdgeNum_));
+            // tileEdgeCount 不能超过搬运边的边界
+            if constexpr (HasDestinationOperand || HasEdgeMap) tileEdgeCount = static_cast<uint32_t>(Min(tileEdgeCount, ubEdgeEnd_ - edgeIndex));
+            uint64_t tileSourceRowBegin = sourceRow;
+            uint32_t tileSourceRowCount = 0;
+            // 一次性计算多个源节点，统计每个源节点要计算多少条边
+            uint32_t sourceRowEdgeEnds[TileSourceRowMaxCapacity];
+            if constexpr (HasSourceOperand) {
+                // 获得 indptr[u+1]
+                while (GetSourceRowEdgeEnd(tileSourceRowBegin) <= edgeIndex) ++tileSourceRowBegin;
+                // 源节点不能超出当前核处理的边界
+                const uint64_t tileSourceRowEnd = Min(numRows_ - 1, tileSourceRowBegin + sourceRowsPerTile_ - 1);
+                tileEdgeCount = static_cast<uint32_t>(Min(tileEdgeCount, GetSourceRowEdgeEnd(tileSourceRowEnd) - edgeIndex));
+                uint64_t rowEnd;
+                do {
+                    rowEnd = GetSourceRowEdgeEnd(tileSourceRowBegin + tileSourceRowCount);
+                    sourceRowEdgeEnds[tileSourceRowCount++] = static_cast<uint32_t>(Min(rowEnd, edgeIndex + tileEdgeCount) - edgeIndex);
+                } while (rowEnd < edgeIndex + tileEdgeCount);
+                sourceRow = tileSourceRowBegin + tileSourceRowCount - 1 + (rowEnd == edgeIndex + tileEdgeCount ? 1 : 0);
+            }
+            const uint32_t bufferSlot = tileIndex % BufferNum;
+            WaitForBuffer(bufferSlot);
+            auto lhsTile = lhsLocal_[bufferSlot * lhsTileElements_];
+            auto rhsTile = rhsLocal_[bufferSlot * rhsTileElements_];
+            const uint32_t outputLocalOffset = BothOperandsUseSource ? sourceRowsPerTile_ * localFeatureStride_ : 0;
+            if (!OperationIsCopy()) CopyOperand<LhsTarget>(lhsTile, lhsGm_, lhsFeatureLength_, lhsOffsetBuf_, lhsNeedsGather, edgeIndex, tileEdgeCount, tileSourceRowBegin, tileSourceRowCount);
+            CopyOperand<RhsTarget>(rhsTile, rhsGm_, rhsFeatureLength_, rhsOffsetBuf_, rhsNeedsGather, edgeIndex, tileEdgeCount, tileSourceRowBegin, tileSourceRowCount);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVectorEvents_[bufferSlot]);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVectorEvents_[bufferSlot]);
+            // 输出会直接放在 rhsTile 里面
+            auto outTile = rhsTile[outputLocalOffset];
+            if constexpr (HasSourceOperand) {
+                uint32_t sourceRowEdgeBegin = 0;
+                // 依次对每个源节点进行计算
+                for (uint32_t sourceRowIndex = 0; sourceRowIndex < tileSourceRowCount; ++sourceRowIndex) {
+                    const uint32_t sourceRowEdgeEnd = sourceRowEdgeEnds[sourceRowIndex];
+                    if (sourceRowEdgeEnd != sourceRowEdgeBegin) {
+                        auto lhsSegment = lhsTile[sourceRowIndex * localFeatureStride_];
+                        auto rhsSegment = rhsTile[BothOperandsUseSource ? sourceRowIndex * localFeatureStride_ : sourceRowEdgeBegin * localFeatureStride_];
+                        ComputeTile(outTile[sourceRowEdgeBegin * localFeatureStride_], lhsSegment, rhsSegment, sourceRowEdgeEnd - sourceRowEdgeBegin);
+                    }
+                    sourceRowEdgeBegin = sourceRowEdgeEnd;
+                }
+            } else {
+                ComputeTile(outTile, lhsTile, rhsTile, tileEdgeCount);
+            }
+            auto resultTile = outTile;
+            if (OperationIsDot()) {
+                resultTile = dotOutBuf_.Get<float>()[bufferSlot * dotOutElementsPerTile_];
+                DotReduce(resultTile, outTile, tileEdgeCount);
+            }
+            if (OperationIsDot() && dotReduction_ == DotReduction::Scalar) {
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(dotScalarToMte3Event_);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(dotScalarToMte3Event_);
+            } else {
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vectorToMte3Events_[bufferSlot]);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vectorToMte3Events_[bufferSlot]);
+            }
+            const uint32_t outputWidth = OperationIsDot() ? dotFeatureCount_ : outFeatureLength_;
+            const uint32_t outputStride = OperationIsDot() ? dotFeatureStride_ : localFeatureStride_;
+            CopyOutputRows(resultTile, edgeIndex, tileEdgeCount, outputWidth, outputStride);
+            SetForBuffer(bufferSlot);
+            edgeIndex += tileEdgeCount;
+        }
+        for (uint32_t bufferIndex = 0; bufferIndex < BufferNum; ++bufferIndex)
+            WaitForBuffer(bufferIndex);
         AscendC::PipeBarrier<PIPE_ALL>();
         ReleaseEvents(pipe);
     }
@@ -231,26 +193,17 @@ public:
 private:
     __aicore__ inline uint32_t Align32(uint32_t byteCount) const { return (byteCount + 31U) & ~31U; }
     __aicore__ inline uint32_t AlignedFeature(uint32_t featureCount) const {
-        return Align32(featureCount * sizeof(T)) / sizeof(T);
+        return Align32(featureCount * sizeof(float)) / sizeof(float);
     }
     __aicore__ inline uint64_t Min(uint64_t lhs, uint64_t rhs) const { return lhs < rhs ? lhs : rhs; }
     __aicore__ inline void InitEvents(AscendC::TPipe &pipe) {
-        if (IsDot()) {
-            dotMte3ToScalarEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::MTE3_S>());
-            dotMte2ToScalarEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::MTE2_S>());
-            if constexpr (IsFp32) {
-                dotVectorToScalarEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::V_S>());
-                dotScalarToMte3Event_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::S_MTE3>());
-            }
+        if (OperationIsDot()) {
+            dotVectorToScalarEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::V_S>());
+            dotScalarToMte3Event_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::S_MTE3>());
         }
-        for (uint32_t slot = 0; slot < BufferCount; ++slot) {
-            if constexpr (IsFp32) {
-                mte2ToVectorEvents_[slot] = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::MTE2_V>());
-                vectorToMte3Events_[slot] = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::V_MTE3>());
-            } else {
-                mte2ToScalarEvents_[slot] = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::MTE2_S>());
-                scalarToMte3Events_[slot] = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::S_MTE3>());
-            }
+        for (uint32_t slot = 0; slot < BufferNum; ++slot) {
+            mte2ToVectorEvents_[slot] = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::MTE2_V>());
+            vectorToMte3Events_[slot] = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::V_MTE3>());
             mte3ToScalarEvents_[slot] = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::MTE3_S>());
         }
         if constexpr (HasSourceOperand || HasDestinationOperand || HasEdgeMap) {
@@ -258,34 +211,19 @@ private:
         }
         if constexpr (UseBroadcast) {
             mte2ToScalarOffsetsEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::MTE2_S>());
-            if constexpr (IsFp32) {
-                scalarToVectorOffsetsEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::S_V>());
-                scalarToVectorInputsEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::S_V>());
-                mte2ToVectorBroadcastEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::MTE2_V>());
-                vectorToMte2BroadcastEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::V_MTE2>());
-            }
-        }
-        if constexpr (IsFp32 && !UseBroadcast) {
-            mte2ToScalarFeatureDrainEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::MTE2_S>());
+            scalarToVectorOffsetsEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::S_V>());
+            mte2ToVectorBroadcastEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::MTE2_V>());
+            vectorToMte2BroadcastEvent_ = static_cast<int32_t>(pipe.AllocEventID<AscendC::HardEvent::V_MTE2>());
         }
     }
     __aicore__ inline void ReleaseEvents(AscendC::TPipe &pipe) {
-        if (IsDot()) {
-            pipe.ReleaseEventID<AscendC::HardEvent::MTE3_S>(dotMte3ToScalarEvent_);
-            pipe.ReleaseEventID<AscendC::HardEvent::MTE2_S>(dotMte2ToScalarEvent_);
-            if constexpr (IsFp32) {
-                pipe.ReleaseEventID<AscendC::HardEvent::V_S>(dotVectorToScalarEvent_);
-                pipe.ReleaseEventID<AscendC::HardEvent::S_MTE3>(dotScalarToMte3Event_);
-            }
+        if (OperationIsDot()) {
+            pipe.ReleaseEventID<AscendC::HardEvent::V_S>(dotVectorToScalarEvent_);
+            pipe.ReleaseEventID<AscendC::HardEvent::S_MTE3>(dotScalarToMte3Event_);
         }
-        for (uint32_t slot = 0; slot < BufferCount; ++slot) {
-            if constexpr (IsFp32) {
-                pipe.ReleaseEventID<AscendC::HardEvent::MTE2_V>(mte2ToVectorEvents_[slot]);
-                pipe.ReleaseEventID<AscendC::HardEvent::V_MTE3>(vectorToMte3Events_[slot]);
-            } else {
-                pipe.ReleaseEventID<AscendC::HardEvent::MTE2_S>(mte2ToScalarEvents_[slot]);
-                pipe.ReleaseEventID<AscendC::HardEvent::S_MTE3>(scalarToMte3Events_[slot]);
-            }
+        for (uint32_t slot = 0; slot < BufferNum; ++slot) {
+            pipe.ReleaseEventID<AscendC::HardEvent::MTE2_V>(mte2ToVectorEvents_[slot]);
+            pipe.ReleaseEventID<AscendC::HardEvent::V_MTE3>(vectorToMte3Events_[slot]);
             pipe.ReleaseEventID<AscendC::HardEvent::MTE3_S>(mte3ToScalarEvents_[slot]);
         }
         if constexpr (HasSourceOperand || HasDestinationOperand || HasEdgeMap) {
@@ -293,15 +231,9 @@ private:
         }
         if constexpr (UseBroadcast) {
             pipe.ReleaseEventID<AscendC::HardEvent::MTE2_S>(mte2ToScalarOffsetsEvent_);
-            if constexpr (IsFp32) {
-                pipe.ReleaseEventID<AscendC::HardEvent::S_V>(scalarToVectorOffsetsEvent_);
-                pipe.ReleaseEventID<AscendC::HardEvent::S_V>(scalarToVectorInputsEvent_);
-                pipe.ReleaseEventID<AscendC::HardEvent::MTE2_V>(mte2ToVectorBroadcastEvent_);
-                pipe.ReleaseEventID<AscendC::HardEvent::V_MTE2>(vectorToMte2BroadcastEvent_);
-            }
-        }
-        if constexpr (IsFp32 && !UseBroadcast) {
-            pipe.ReleaseEventID<AscendC::HardEvent::MTE2_S>(mte2ToScalarFeatureDrainEvent_);
+            pipe.ReleaseEventID<AscendC::HardEvent::S_V>(scalarToVectorOffsetsEvent_);
+            pipe.ReleaseEventID<AscendC::HardEvent::MTE2_V>(mte2ToVectorBroadcastEvent_);
+            pipe.ReleaseEventID<AscendC::HardEvent::V_MTE2>(vectorToMte2BroadcastEvent_);
         }
     }
     __aicore__ inline void WaitForBuffer(uint32_t slot) {
@@ -311,15 +243,15 @@ private:
     __aicore__ inline void SetForBuffer(uint32_t slot) {
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(mte3ToScalarEvents_[slot]);
     }
-    __aicore__ inline void CopyIndices(uint64_t csrEdge) {
+    __aicore__ inline void CopyIndices(uint64_t edgeIndex) {
         if constexpr (HasDestinationOperand || HasEdgeMap) {
-            if (csrEdge < indicesCacheBegin_ || csrEdge >= edgeCacheEnd_) {
-                indicesCacheBegin_ = csrEdge;
-                edgeCacheEnd_ = Min(edgeEnd_, csrEdge + indexCacheEdges_);
-                const AscendC::DataCopyExtParams copyParams = {1, static_cast<uint32_t>((edgeCacheEnd_ - csrEdge) * sizeof(IdType)), 0, 0, 0};
+            if (edgeIndex < ubEdgeBegin_ || edgeIndex >= ubEdgeEnd_) {
+                ubEdgeBegin_ = edgeIndex;
+                ubEdgeEnd_ = Min(blockEdgeEnd_, edgeIndex + tileEdgeIndexCapacity_);
+                const AscendC::DataCopyExtParams copyParams = {1, static_cast<uint32_t>((ubEdgeEnd_ - edgeIndex) * sizeof(IdType)), 0, 0, 0};
                 const AscendC::DataCopyPadExtParams<IdType> padParams = {false, 0, 0, 0};
-                if constexpr (HasDestinationOperand) AscendC::DataCopyPad(indicesLocal_, indicesGm_[csrEdge], copyParams, padParams);
-                if constexpr (HasEdgeMap) AscendC::DataCopyPad(edgeMapLocal_, edgeMapGm_[csrEdge], copyParams, padParams);
+                if constexpr (HasDestinationOperand) AscendC::DataCopyPad(indicesLocal_, indicesGm_[edgeIndex], copyParams, padParams);
+                if constexpr (HasEdgeMap) AscendC::DataCopyPad(edgeMapLocal_, edgeMapGm_[edgeIndex], copyParams, padParams);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarMetadataEvent_);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarMetadataEvent_);
             }
@@ -329,8 +261,8 @@ private:
     __aicore__ inline uint64_t GetSourceRowEdgeEnd(uint64_t sourceRow) {
         const uint64_t indptrIndex = sourceRow + 1;
         if (indptrIndex < indptrCacheBegin_ || indptrIndex >= indptrCacheEnd_) {
-            indptrCacheBegin_ = indptrIndex / IndptrCacheEntryCount * IndptrCacheEntryCount;
-            indptrCacheEnd_ = Min(numRows_ + 1, indptrCacheBegin_ + IndptrCacheEntryCount);
+            indptrCacheBegin_ = indptrIndex / IndptrElementNumPerCopy * IndptrElementNumPerCopy;
+            indptrCacheEnd_ = Min(numRows_ + 1, indptrCacheBegin_ + IndptrElementNumPerCopy);
             const AscendC::DataCopyExtParams copyParams = {1, static_cast<uint32_t>((indptrCacheEnd_ - indptrCacheBegin_) * sizeof(IdType)), 0, 0, 0};
             AscendC::DataCopyPad(indptrLocal_, indptrGm_[indptrCacheBegin_], copyParams, AscendC::DataCopyPadExtParams<IdType>{false, 0, 0, 0});
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarMetadataEvent_);
@@ -339,235 +271,134 @@ private:
         return static_cast<uint64_t>(indptrLocal_.GetValue(indptrIndex - indptrCacheBegin_));
     }
     template <uint32_t Target>
-    __aicore__ inline uint64_t GetFeatureRow(uint64_t csrEdge, uint32_t rowIndex, uint64_t tileSourceRowBegin) {
-        if constexpr (Target == 0) return tileSourceRowBegin + rowIndex;
-        else if constexpr (Target == 1) {
-            if constexpr (HasEdgeMap) return static_cast<uint64_t>(edgeMapLocal_.GetValue(csrEdge - indicesCacheBegin_ + rowIndex));
-            else return csrEdge + rowIndex;
-        } else return static_cast<uint64_t>(indicesLocal_.GetValue(csrEdge - indicesCacheBegin_ + rowIndex));
-    }
-    __aicore__ inline void CopyFeatureRow(const AscendC::LocalTensor<T> &localData,
-                                 const AscendC::GlobalTensor<T> &globalData, uint64_t globalElementOffset, uint32_t featureCount, uint32_t localRowStride) {
-        const uint32_t paddingElements = localRowStride - featureCount;
-        AscendC::DataCopyPad(localData, globalData[globalElementOffset], AscendC::DataCopyExtParams{1, featureCount * static_cast<uint32_t>(sizeof(T)), 0, 0, 0},
-            AscendC::DataCopyPadExtParams<T>{paddingElements != 0, 0, static_cast<uint8_t>(paddingElements), 0});
-    }
-    // Copy 广播时所需要的特征值
-    template <uint32_t Target>
-    __aicore__ inline void CopyGatherNeedFeature(const AscendC::LocalTensor<T> &localData, const AscendC::GlobalTensor<T> &globalData, uint32_t inputFeatureSize, uint64_t start, uint32_t featureCount, uint32_t localRowStride, uint64_t csrEdge, uint32_t rowCount, uint64_t tileSourceRowBegin) {
-        if constexpr (Target == 0 || (Target == 1 && !HasEdgeMap)) {
-            const uint64_t row = Target == 0 ? tileSourceRowBegin : csrEdge;
-            if (start == 0 && featureCount == inputFeatureSize && localRowStride == featureCount) {
-                AscendC::DataCopy(localData, globalData[row * inputFeatureSize], rowCount * featureCount);
-                return;
-            }
-            const uint64_t rowGapBytes = (static_cast<uint64_t>(inputFeatureSize) - featureCount) * sizeof(T);
-            AscendC::DataCopyPad(localData, globalData[row * inputFeatureSize + start], AscendC::DataCopyExtParams{static_cast<uint16_t>(rowCount), featureCount * static_cast<uint32_t>(sizeof(T)), static_cast<uint32_t>(rowGapBytes), 0, 0}, AscendC::DataCopyPadExtParams<T>{localRowStride != featureCount, 0, static_cast<uint8_t>(localRowStride - featureCount), 0});
-            return;
-        }
-        if constexpr (Target != 0 && (Target == 2 || HasEdgeMap)) {
-            if (featureCount == localRowStride && (inputFeatureSize * sizeof(T)) % 32 == 0 && (start * sizeof(T)) % 32 == 0) {
-                uint32_t rowIndex = 0;
-                for (; rowIndex + 4 <= rowCount; rowIndex += 4) {
-                    const uint64_t row0 = GetFeatureRow<Target>(csrEdge, rowIndex, tileSourceRowBegin);
-                    const uint64_t row1 = GetFeatureRow<Target>(csrEdge, rowIndex + 1, tileSourceRowBegin);
-                    const uint64_t row2 = GetFeatureRow<Target>(csrEdge, rowIndex + 2, tileSourceRowBegin);
-                    const uint64_t row3 = GetFeatureRow<Target>(csrEdge, rowIndex + 3, tileSourceRowBegin);
-                    AscendC::DataCopy(localData[rowIndex * localRowStride], globalData[row0 * inputFeatureSize + start], featureCount);
-                    AscendC::DataCopy(localData[(rowIndex + 1) * localRowStride], globalData[row1 * inputFeatureSize + start], featureCount);
-                    AscendC::DataCopy(localData[(rowIndex + 2) * localRowStride], globalData[row2 * inputFeatureSize + start], featureCount);
-                    AscendC::DataCopy(localData[(rowIndex + 3) * localRowStride], globalData[row3 * inputFeatureSize + start], featureCount);
-                }
-                for (; rowIndex < rowCount; ++rowIndex) {
-                    const uint64_t row = GetFeatureRow<Target>(csrEdge, rowIndex, tileSourceRowBegin);
-                    AscendC::DataCopy(localData[rowIndex * localRowStride], globalData[row * inputFeatureSize + start], featureCount);
-                }
-                return;
-            }
-        }
-        for (uint32_t i = 0; i < rowCount; ++i) {
-            CopyFeatureRow(localData[i * localRowStride], globalData, GetFeatureRow<Target>(csrEdge, i, tileSourceRowBegin) * inputFeatureSize + start, featureCount, localRowStride);
-        }
-    }
-
-    __aicore__ inline BroadcastPlan PrepareBroadcastPlan(const AscendC::GlobalTensor<int64_t> &offsets, AscendC::TBuf<AscendC::TPosition::VECCALC> &offsetBuf, bool hasOffsetTensor, uint32_t inputFeatureSize) {
-        BroadcastPlan plan;
-        if (!hasOffsetTensor && inputFeatureSize == outFeatureSize_) return plan;
-        auto elementOffsets = offsetBuf.Get<int64_t>();
-        if (hasOffsetTensor) {
-            const uint32_t firstOffset = IsDot() ? featureBegin_ % reduceSize_ : 0;
-            const uint32_t offsetBegin = IsDot() ? featureBegin_ / reduceSize_ : featureBegin_;
-            const uint32_t offsetCount = IsDot() ? (static_cast<uint64_t>(firstOffset) + featureCount_ - 1) / reduceSize_ + 1 : featureCount_;
-            AscendC::DataCopyPad(elementOffsets, offsets[offsetBegin], AscendC::DataCopyExtParams{1, offsetCount * static_cast<uint32_t>(sizeof(int64_t)), 0, 0, 0}, AscendC::DataCopyPadExtParams<int64_t>{false, 0, 0, 0});
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarOffsetsEvent_);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarOffsetsEvent_);
-            // Dot 的 offset 以规约组为单位；倒序原地展开，避免覆盖未读取的组 offset。
-            if (IsDot()) {
-                for (uint32_t i = featureCount_; i > 0; --i) {
-                    const uint64_t position = static_cast<uint64_t>(firstOffset) + i - 1;
-                    const uint32_t groupIndex = position / reduceSize_;
-                    const uint32_t offsetInGroup = position % reduceSize_;
-                    const int64_t inputGroup = elementOffsets.GetValue(groupIndex);
-                    elementOffsets.SetValue(i - 1, inputGroup * reduceSize_ + offsetInGroup);
-                }
+    // 返回特征向量所对应的行号
+    __aicore__ inline uint64_t GetFeatureRow(uint64_t edgeIndex, uint32_t rowIndex, uint64_t tileSourceRowBegin) {
+        if constexpr (Target == 0) {
+            return tileSourceRowBegin + rowIndex;
+        } else if constexpr (Target == 1) {
+            if constexpr (HasEdgeMap) {
+                return static_cast<uint64_t>(edgeMapLocal_.GetValue(edgeIndex - ubEdgeBegin_ + rowIndex));
+            } else {
+                return edgeIndex + rowIndex;
             }
         } else {
-            AscendC::Duplicate(elementOffsets.template ReinterpretCast<int32_t>(), int32_t{0}, 2 * featureCount_);
-            ft::Fence<AscendC::HardEvent::V_S>();
+            return static_cast<uint64_t>(indicesLocal_.GetValue(edgeIndex - ubEdgeBegin_ + rowIndex));
         }
-        uint64_t minInputOffset = static_cast<uint64_t>(elementOffsets.GetValue(0));
-        uint64_t maxInputOffset = minInputOffset;
-        bool isIdentity = inputFeatureSize == outFeatureSize_;
-        for (uint32_t featureIndex = 0; featureIndex < featureCount_; ++featureIndex) {
-            const uint64_t inputOffset = static_cast<uint64_t>(elementOffsets.GetValue(featureIndex));
-            if (inputOffset < minInputOffset) minInputOffset = inputOffset;
-            if (inputOffset > maxInputOffset) maxInputOffset = inputOffset;
-            if (inputOffset != static_cast<uint64_t>(featureBegin_) + featureIndex) isIdentity = false;
+    }
+    __aicore__ inline void CopyFeatureRow(const AscendC::LocalTensor<float> &localData, const AscendC::GlobalTensor<float> &globalData, uint64_t globalElementOffset, uint32_t featureCount, uint32_t localRowStride) {
+        const uint32_t paddingElements = localRowStride - featureCount;
+        AscendC::DataCopyPad(localData, globalData[globalElementOffset], AscendC::DataCopyExtParams{1, featureCount * static_cast<uint32_t>(sizeof(float)), 0, 0, 0}, AscendC::DataCopyPadExtParams<float>{paddingElements != 0, 0, static_cast<uint8_t>(paddingElements), 0});
+    }
+    // 将所选实体行的完整输入特征搬入 UB。
+    template <uint32_t Target>
+    __aicore__ inline void CopyInFeatures(const AscendC::LocalTensor<float> &localData, const AscendC::GlobalTensor<float> &globalData, uint32_t inputFeatureSize, uint64_t edgeIndex, uint32_t rowCount, uint64_t tileSourceRowBegin) {
+        const uint32_t localRowStride = AlignedFeature(inputFeatureSize);
+        if constexpr (Target == 0 || (Target == 1 && !HasEdgeMap)) {
+            const uint64_t featureRowBegin = Target == 0 ? tileSourceRowBegin : edgeIndex;
+            const uint32_t rowBytes = inputFeatureSize * sizeof(float);
+            const uint8_t rightPadding = static_cast<uint8_t>(localRowStride - inputFeatureSize);
+            const bool contiguousRows = rightPadding == 0;
+            const uint16_t blockCount = contiguousRows ? 1 : static_cast<uint16_t>(rowCount);
+            const uint32_t blockBytes = contiguousRows ? rowCount * rowBytes : rowBytes;
+            AscendC::DataCopyPad(localData, globalData[featureRowBegin * inputFeatureSize], AscendC::DataCopyExtParams{blockCount, blockBytes, 0, 0, 0}, AscendC::DataCopyPadExtParams<float>{rightPadding != 0, 0, rightPadding, 0});
+            return;
         }
-        if (isIdentity) return plan;
-        plan.isIdentity = false;
-        plan.minInputOffset = minInputOffset;
-        const uint64_t inputSpan = maxInputOffset - minInputOffset + 1;
-        plan.fitsTemp = inputSpan <= tempFeatureCapacity_;
-        if (plan.fitsTemp) {
-            plan.inputSpan = static_cast<uint32_t>(inputSpan);
-            plan.tempRowStride = AlignedFeature(plan.inputSpan);
-            // FP64 transport gathers both words of each IEEE-754 lane.
-            constexpr uint32_t words = sizeof(T) / sizeof(uint32_t);
-            auto byteOffsets = offsetBuf.Get<uint32_t>();
-            for (uint32_t i = 0; i < featureCount_; ++i) {
-                const uint32_t offset = (elementOffsets.GetValue(i) - minInputOffset) * sizeof(T);
-                byteOffsets.SetValue(words * i, offset);
-                if constexpr (words == 2) byteOffsets.SetValue(words * i + 1, offset + 4);
-            }
-            if constexpr (IsFp32) {
-                AscendC::SetFlag<AscendC::HardEvent::S_V>(scalarToVectorOffsetsEvent_);
-                AscendC::WaitFlag<AscendC::HardEvent::S_V>(scalarToVectorOffsetsEvent_);
-            } else {
-                ft::Fence<AscendC::HardEvent::S_V>();
-            }
+        uint32_t rowIndex = 0;
+        for (; rowIndex + 4 <= rowCount; rowIndex += 4) {
+            const uint64_t row0 = GetFeatureRow<Target>(edgeIndex, rowIndex, tileSourceRowBegin);
+            CopyFeatureRow(localData[rowIndex * localRowStride], globalData, row0 * inputFeatureSize, inputFeatureSize, localRowStride);
+            const uint64_t row1 = GetFeatureRow<Target>(edgeIndex, rowIndex + 1, tileSourceRowBegin);
+            CopyFeatureRow(localData[(rowIndex + 1) * localRowStride], globalData, row1 * inputFeatureSize, inputFeatureSize, localRowStride);
+            const uint64_t row2 = GetFeatureRow<Target>(edgeIndex, rowIndex + 2, tileSourceRowBegin);
+            CopyFeatureRow(localData[(rowIndex + 2) * localRowStride], globalData, row2 * inputFeatureSize, inputFeatureSize, localRowStride);
+            const uint64_t row3 = GetFeatureRow<Target>(edgeIndex, rowIndex + 3, tileSourceRowBegin);
+            CopyFeatureRow(localData[(rowIndex + 3) * localRowStride], globalData, row3 * inputFeatureSize, inputFeatureSize, localRowStride);
         }
-        return plan;
+        for (; rowIndex < rowCount; ++rowIndex) {
+            const uint64_t featureRowBegin = GetFeatureRow<Target>(edgeIndex, rowIndex, tileSourceRowBegin);
+            CopyFeatureRow(localData[rowIndex * localRowStride], globalData, featureRowBegin * inputFeatureSize, inputFeatureSize, localRowStride);
+        }
+    }
+
+    // 普通算子的 offset 按元素给出；dot 按规约组给出，需要在 UB 中展开。
+    __aicore__ inline void CopyOffsets(const AscendC::GlobalTensor<int64_t> &offsets, const AscendC::LocalTensor<int64_t> &elements) {
+        uint32_t count = outFeatureLength_;
+        if (dotReduceLength_ > 1) {
+            count = outFeatureLength_ / dotReduceLength_;
+        }
+        AscendC::DataCopyPad(elements, offsets, AscendC::DataCopyExtParams{1, count * static_cast<uint32_t>(sizeof(int64_t)), 0, 0, 0}, AscendC::DataCopyPadExtParams<int64_t>{false, 0, 0, 0});
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarOffsetsEvent_);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarOffsetsEvent_);
+
+        if (dotReduceLength_ == 1) return;
+        // 将组 offset 转换为元素 offset
+        for (uint32_t i = outFeatureLength_; i > 0; --i) {
+            const uint32_t pos = i - 1;
+            const int64_t group = elements.GetValue(pos / dotReduceLength_);
+            elements.SetValue(i - 1, group * dotReduceLength_ + pos % dotReduceLength_);
+        }
+    }
+
+    __aicore__ inline bool PrepareGatherOffsetsIfNeeded(bool hasOffset, uint32_t inputFeatureSize, const AscendC::GlobalTensor<int64_t> &offsets, AscendC::TBuf<AscendC::TPosition::VECCALC> &offsetBuf) {
+        if constexpr (!UseBroadcast) return false;
+        // 广播只扩展长度为 1 的轴。元素数相同的一侧可直接搬入计算缓冲区。
+        if (inputFeatureSize == outFeatureLength_) return false;
+        // 将 offsets 单位从元素转换为字节
+        auto byteOffsets = offsetBuf.Get<int32_t>();
+        if (hasOffset) {
+            auto elements = offsetBuf.Get<int64_t>();
+            CopyOffsets(offsets, elements);
+            AscendC::SetFlag<AscendC::HardEvent::S_V>(scalarToVectorOffsetsEvent_);
+            AscendC::WaitFlag<AscendC::HardEvent::S_V>(scalarToVectorOffsetsEvent_);
+
+            // 借用尚未搬入特征的 lhs UB 缓冲区，取每个 int64 偏移的低 32 位。
+            auto elementOffsets = lhsLocal_.ReinterpretCast<int32_t>();
+            uint64_t retainedCount = 0;
+            AscendC::GatherMask(elementOffsets, elements.ReinterpretCast<int32_t>(), uint8_t{1}, true, 2 * outFeatureLength_, AscendC::GatherMaskParams{1, 1, 8, 0}, retainedCount);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Muls(byteOffsets, elementOffsets, static_cast<int32_t>(sizeof(float)), outFeatureLength_);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vectorToMte2BroadcastEvent_);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(vectorToMte2BroadcastEvent_);
+        } else {
+            AscendC::Duplicate(byteOffsets, int32_t{0}, outFeatureLength_);
+        }
+        return true;
     }
 
     template <uint32_t Target>
-    __aicore__ inline void CopyOperand(const AscendC::LocalTensor<T> &localData, const AscendC::GlobalTensor<T> &globalData, uint32_t inputFeatureSize, AscendC::TBuf<AscendC::TPosition::VECCALC> &offsetBuf, const BroadcastPlan &plan, uint64_t csrEdge, uint32_t edgeCount, uint64_t tileSourceRowBegin, uint32_t sourceRowCount) {
-        const uint32_t rowCount = Target == 0 ? sourceRowCount : edgeCount;
+    __aicore__ inline void CopyOperand(const AscendC::LocalTensor<float> &localData, const AscendC::GlobalTensor<float> &globalData, uint32_t inputFeatureSize, AscendC::TBuf<AscendC::TPosition::VECCALC> &offsetBuf, bool needsGather, uint64_t edgeIndex, uint32_t edgeCount, uint64_t tileSourceRowBegin, uint32_t tileSourceRowCount) {
+        const uint32_t rowCount = Target == 0 ? tileSourceRowCount : edgeCount;
         if constexpr (UseBroadcast) {
             // 广播时搬运操作数
-            if (!plan.isIdentity) {
-                auto offsets = offsetBuf.Get<int64_t>();
-                if (!plan.fitsTemp) {
-                    // A broadcast wrap can span distant GM addresses even
-                    // when most of the row consists of short contiguous runs.
-                    constexpr uint32_t lanes = BlockBytes / sizeof(T);
-                    for (uint32_t f = 0; f < featureCount_; f += lanes) {
-                        const uint32_t n = static_cast<uint32_t>(Min(featureCount_ - f, lanes));
-                        const uint64_t first = offsets.GetValue(f);
-                        bool linear = true;
-                        for (uint32_t k = 1; k < n && linear; ++k)
-                            linear = static_cast<uint64_t>(offsets.GetValue(f + k)) == first + k;
-                        for (uint32_t i = 0; i < rowCount; ++i) {
-                            const uint64_t row = GetFeatureRow<Target>(csrEdge, i, tileSourceRowBegin);
-                            auto block = localData[i * localFeatureStride_ + f];
-                            if (linear) {
-                                CopyFeatureRow(block, globalData, row * inputFeatureSize + first, n, lanes);
-                            } else {
-                                for (uint32_t k = 0; k < n; ++k)
-                                    block.SetValue(k, globalData.GetValue(row * inputFeatureSize + offsets.GetValue(f + k)));
-                                if constexpr (IsFp32)
-                                    for (uint32_t k = n; k < lanes; ++k) block.SetValue(k, 0);
-                            }
-                        }
-                    }
-                    return;
+            if (needsGather) {
+                auto temp = broadcastTempBuf_.Get<float>();
+                const uint32_t inputStride = AlignedFeature(inputFeatureSize);
+                CopyInFeatures<Target>(temp, globalData, inputFeatureSize, edgeIndex, rowCount, tileSourceRowBegin);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVectorBroadcastEvent_);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVectorBroadcastEvent_);
+                if (outFeatureLength_ != localFeatureStride_) {
+                    AscendC::Duplicate(localData, 0.0F, rowCount * localFeatureStride_);
+                    AscendC::PipeBarrier<PIPE_V>();
                 }
-                auto temp = broadcastTempBuf_.Get<T>();
-                CopyGatherNeedFeature<Target>(temp, globalData, inputFeatureSize, plan.minInputOffset, plan.inputSpan, plan.tempRowStride, csrEdge, rowCount, tileSourceRowBegin);
-                if constexpr (IsFp32) {
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVectorBroadcastEvent_);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVectorBroadcastEvent_);
-                    if (featureCount_ != localFeatureStride_) {
-                        AscendC::Duplicate(localData, 0.0F, rowCount * localFeatureStride_);
-                        AscendC::PipeBarrier<PIPE_V>();
-                    }
-                    auto byteOffsets = offsetBuf.Get<uint32_t>();
-                    for (uint32_t i = 0; i < rowCount; ++i) AscendC::Gather(localData[i * localFeatureStride_], temp[i * plan.tempRowStride], byteOffsets, 0, featureCount_);
-                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vectorToMte2BroadcastEvent_);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(vectorToMte2BroadcastEvent_);
-                } else {
-                    ft::Fence<AscendC::HardEvent::MTE2_V>();
-                    auto byteOffsets = offsetBuf.Get<uint32_t>();
-                    auto output = localData.template ReinterpretCast<uint32_t>();
-                    auto source = temp.template ReinterpretCast<uint32_t>();
-                    for (uint32_t i = 0; i < rowCount; ++i)
-                        AscendC::Gather(output[2 * i * localFeatureStride_], source[2 * i * plan.tempRowStride],
-                                        byteOffsets, 0, 2 * featureCount_);
-                    ft::Fence<AscendC::HardEvent::V_MTE2>();
-                    ft::Fence<AscendC::HardEvent::V_S>();
+                auto byteOffsets = offsetBuf.Get<uint32_t>();
+                for (uint32_t i = 0; i < rowCount; ++i) {
+                    AscendC::Gather(localData[i * localFeatureStride_], temp[i * inputStride], byteOffsets, 0, outFeatureLength_);
                 }
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vectorToMte2BroadcastEvent_);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(vectorToMte2BroadcastEvent_);
                 return;
             }
         }
-        // 非广播时搬运操作数
-        if constexpr (Target == 0 || (Target == 1 && !HasEdgeMap)) {
-            const uint64_t row = Target == 0 ? tileSourceRowBegin : csrEdge;
-            if (featureBegin_ == 0 && featureCount_ == inputFeatureSize && localFeatureStride_ == featureCount_) {
-                AscendC::DataCopy(localData, globalData[row * inputFeatureSize], rowCount * featureCount_);
-                return;
-            }
-            const uint64_t rowGapBytes = (static_cast<uint64_t>(inputFeatureSize) - featureCount_) * sizeof(T);
-            AscendC::DataCopyPad(localData, globalData[row * inputFeatureSize + featureBegin_], AscendC::DataCopyExtParams{static_cast<uint16_t>(rowCount), featureCount_ * static_cast<uint32_t>(sizeof(T)), static_cast<uint32_t>(rowGapBytes), 0, 0}, AscendC::DataCopyPadExtParams<T>{localFeatureStride_ != featureCount_, 0, static_cast<uint8_t>(localFeatureStride_ - featureCount_), 0});
-            return;
-        }
-        if constexpr (Target != 0 && (Target == 2 || HasEdgeMap)) {
-            if (featureCount_ == localFeatureStride_ && (inputFeatureSize * sizeof(T)) % 32 == 0 && (featureBegin_ * sizeof(T)) % 32 == 0) {
-                uint32_t rowIndex = 0;
-                for (; rowIndex + 4 <= rowCount; rowIndex += 4) {
-                    const uint64_t row0 = GetFeatureRow<Target>(csrEdge, rowIndex, tileSourceRowBegin);
-                    const uint64_t row1 = GetFeatureRow<Target>(csrEdge, rowIndex + 1, tileSourceRowBegin);
-                    const uint64_t row2 = GetFeatureRow<Target>(csrEdge, rowIndex + 2, tileSourceRowBegin);
-                    const uint64_t row3 = GetFeatureRow<Target>(csrEdge, rowIndex + 3, tileSourceRowBegin);
-                    AscendC::DataCopy(localData[rowIndex * localFeatureStride_], globalData[row0 * inputFeatureSize + featureBegin_], featureCount_);
-                    AscendC::DataCopy(localData[(rowIndex + 1) * localFeatureStride_], globalData[row1 * inputFeatureSize + featureBegin_], featureCount_);
-                    AscendC::DataCopy(localData[(rowIndex + 2) * localFeatureStride_], globalData[row2 * inputFeatureSize + featureBegin_], featureCount_);
-                    AscendC::DataCopy(localData[(rowIndex + 3) * localFeatureStride_], globalData[row3 * inputFeatureSize + featureBegin_], featureCount_);
-                }
-                for (; rowIndex < rowCount; ++rowIndex) {
-                    const uint64_t row = GetFeatureRow<Target>(csrEdge, rowIndex, tileSourceRowBegin);
-                    AscendC::DataCopy(localData[rowIndex * localFeatureStride_], globalData[row * inputFeatureSize + featureBegin_], featureCount_);
-                }
-                return;
-            }
-        }
-        const uint32_t paddingElements = localFeatureStride_ - featureCount_;
-        for (uint32_t i = 0; i < rowCount; ++i) {
-            const uint64_t row = GetFeatureRow<Target>(csrEdge, i, tileSourceRowBegin);
-            AscendC::DataCopyPad(localData[i * localFeatureStride_], globalData[row * inputFeatureSize + featureBegin_], AscendC::DataCopyExtParams{1, featureCount_ * static_cast<uint32_t>(sizeof(T)), 0, 0, 0}, AscendC::DataCopyPadExtParams<T>{paddingElements != 0, 0, static_cast<uint8_t>(paddingElements), 0});
-        }
+        CopyInFeatures<Target>(localData, globalData, inputFeatureSize, edgeIndex, rowCount, tileSourceRowBegin);
     }
 
-    __aicore__ inline bool IsCopy() const {
+    __aicore__ inline bool OperationIsCopy() const {
         return operation_ == SDDMMCsrOp::CopyLhs || operation_ == SDDMMCsrOp::CopyRhs;
     }
-    __aicore__ inline bool IsDot() const {
+    __aicore__ inline bool OperationIsDot() const {
         return operation_ == SDDMMCsrOp::Dot;
     }
-    __aicore__ inline uint64_t ComputeScalar(uint64_t lhs, uint64_t rhs) const {
-        if constexpr (SwapInputsHs) {
-            const uint64_t saved = lhs;
-            lhs = rhs;
-            rhs = saved;
-        }
-        switch (operation_) {
-            case SDDMMCsrOp::Sub: return SubFp64Bits(lhs, rhs);
-            case SDDMMCsrOp::Mul:
-            case SDDMMCsrOp::Dot: return MulFp64Bits(lhs, rhs);
-            case SDDMMCsrOp::Div: return DivFp64Bits(lhs, rhs);
-            default: return AddFp64Bits(lhs, rhs);
-        }
-    }
-    __aicore__ inline void ComputeVector(const AscendC::LocalTensor<T> &out, const AscendC::LocalTensor<T> &lhs, const AscendC::LocalTensor<T> &rhs, uint32_t count) {
+    __aicore__ inline void VectorCompute(const AscendC::LocalTensor<float> &out, const AscendC::LocalTensor<float> &lhs, const AscendC::LocalTensor<float> &rhs, uint32_t count) {
         const auto left = SwapInputsHs ? rhs : lhs;
         const auto right = SwapInputsHs ? lhs : rhs;
         switch (operation_) {
@@ -578,7 +409,7 @@ private:
             default: AscendC::Add(out, left, right, count); break;
         }
     }
-    __aicore__ inline void ComputeVector(const AscendC::LocalTensor<T> &out, const AscendC::LocalTensor<T> &lhs, const AscendC::LocalTensor<T> &rhs, uint32_t mask, uint8_t repeats, AscendC::BinaryRepeatParams params) {
+    __aicore__ inline void VectorCompute(const AscendC::LocalTensor<float> &out, const AscendC::LocalTensor<float> &lhs, const AscendC::LocalTensor<float> &rhs, uint32_t mask, uint8_t repeats, AscendC::BinaryRepeatParams params) {
         const auto left = SwapInputsHs ? rhs : lhs;
         const auto right = SwapInputsHs ? lhs : rhs;
         if constexpr (SwapInputsHs) {
@@ -587,238 +418,160 @@ private:
             params.src1RepStride = saved;
         }
         switch (operation_) {
-            case SDDMMCsrOp::Sub: AscendC::Sub<T, false>(out, left, right, mask, repeats, params); break;
+            case SDDMMCsrOp::Sub: AscendC::Sub<float, false>(out, left, right, mask, repeats, params); break;
             case SDDMMCsrOp::Mul:
-            case SDDMMCsrOp::Dot: AscendC::Mul<T, false>(out, left, right, mask, repeats, params); break;
-            case SDDMMCsrOp::Div: AscendC::Div<T, false>(out, left, right, mask, repeats, params); break;
-            default: AscendC::Add<T, false>(out, left, right, mask, repeats, params); break;
+            case SDDMMCsrOp::Dot: AscendC::Mul<float, false>(out, left, right, mask, repeats, params); break;
+            case SDDMMCsrOp::Div: AscendC::Div<float, false>(out, left, right, mask, repeats, params); break;
+            default: AscendC::Add<float, false>(out, left, right, mask, repeats, params); break;
         }
     }
-    __aicore__ inline void ComputeTile(const AscendC::LocalTensor<T> &out, const AscendC::LocalTensor<T> &lhs, const AscendC::LocalTensor<T> &rhs, uint32_t edgeCount) {
-        if (IsCopy()) {
+    __aicore__ inline void ComputeTile(const AscendC::LocalTensor<float> &out, const AscendC::LocalTensor<float> &lhs, const AscendC::LocalTensor<float> &rhs, uint32_t edgeCount) {
+        if (OperationIsCopy()) {
             if constexpr (BothOperandsUseSource) {
                 for (uint32_t i = 0; i < edgeCount; ++i) {
-                    if constexpr (IsFp32) {
-                        AscendC::DataCopy(out[i * localFeatureStride_], rhs, localFeatureStride_);
-                    } else {
-                        ft::Fence<AscendC::HardEvent::MTE2_V>();
-                        AscendC::DataCopy(out[i * localFeatureStride_].template ReinterpretCast<uint32_t>(),
-                                          rhs.template ReinterpretCast<uint32_t>(), 2 * localFeatureStride_);
-                        ft::Fence<AscendC::HardEvent::V_S>();
-                    }
+                    AscendC::DataCopy(out[i * localFeatureStride_], rhs, localFeatureStride_);
                 }
             }
             return;
         }
-        if constexpr (IsFp32) {
-            if constexpr (!HasSourceOperand) {
-                ComputeVector(out, lhs, rhs, edgeCount * localFeatureStride_);
-                return;
-            }
-            // 有原节点时，需要设置 repeat
-            if (localFeatureStride_ / 8 < 256) {
-                const uint8_t strideBlocks = static_cast<uint8_t>(localFeatureStride_ / 8);
-                const AscendC::BinaryRepeatParams repeatParams = {1, 1, 1, strideBlocks, 0, static_cast<uint8_t>(BothOperandsUseSource ? 0 : strideBlocks)};
-                AscendC::SetMaskNorm();
-                AscendC::SetVectorMask<T>(static_cast<int32_t>(featureCount_ < 64 ? featureCount_ : 64));
-                const uint32_t fullVectorFeatures = featureCount_ / 64 * 64;
-                for (uint32_t featureIndex = 0; featureIndex < fullVectorFeatures; featureIndex += 64) {
-                    ComputeVector(out[featureIndex], lhs[featureIndex], rhs[featureIndex], 64, static_cast<uint8_t>(edgeCount), repeatParams);
-                }
-                const uint32_t tailFeatures = featureCount_ - fullVectorFeatures;
-                if (tailFeatures != 0) {
-                    if (fullVectorFeatures != 0) AscendC::SetVectorMask<T>(static_cast<int32_t>(tailFeatures));
-                    ComputeVector(out[fullVectorFeatures], lhs[fullVectorFeatures], rhs[fullVectorFeatures], tailFeatures, static_cast<uint8_t>(edgeCount), repeatParams);
-                    if (fullVectorFeatures != 0) AscendC::SetVectorMask<T>(64);
-                }
-                return;
-            }
-            for (uint32_t i = 0; i < edgeCount; ++i) {
-                ComputeVector(out[i * localFeatureStride_], lhs, rhs[BothOperandsUseSource ? 0 : i * localFeatureStride_], featureCount_);
-            }
-        } else {
-            if constexpr (BothOperandsUseSource) {
-                for (uint32_t f = 0; f < featureCount_; ++f)
-                    out.SetValue(f, ComputeScalar(lhs.GetValue(f), rhs.GetValue(f)));
-                ft::Fence<AscendC::HardEvent::S_V>();
-                auto words = out.template ReinterpretCast<uint32_t>();
-                for (uint32_t i = 1; i < edgeCount; ++i)
-                    AscendC::DataCopy(words[2 * i * localFeatureStride_], words, 2 * localFeatureStride_);
-                ft::Fence<AscendC::HardEvent::V_S>();
-            } else {
-                for (uint32_t i = 0; i < edgeCount; ++i) {
-                    for (uint32_t f = 0; f < featureCount_; ++f) {
-                        const uint64_t l = lhs.GetValue((HasSourceOperand ? 0 : i * localFeatureStride_) + f);
-                        const uint64_t r = rhs.GetValue(i * localFeatureStride_ + f);
-                        out.SetValue(i * localFeatureStride_ + f, ComputeScalar(l, r));
-                    }
-                }
-            }
+        if constexpr (!HasSourceOperand) {
+            VectorCompute(out, lhs, rhs, edgeCount * localFeatureStride_);
+            return;
         }
-    }
-    __aicore__ inline uint64_t GetOutputEdge(uint64_t csrEdge, uint32_t row) const {
-        if constexpr (HasEdgeMap) return static_cast<uint64_t>(edgeMapLocal_.GetValue(csrEdge - indicesCacheBegin_ + row));
-        return csrEdge + row;
-    }
-    __aicore__ inline void ReduceDot(const AscendC::LocalTensor<T> &out, const AscendC::LocalTensor<T> &products, uint64_t csrEdge, uint32_t edgeCount) {
-        const uint32_t firstOffset = featureBegin_ % reduceSize_;
-        dotFeatureCount_ = (firstOffset + featureCount_ - 1) / reduceSize_ + 1;
-        dotFeatureStride_ = AlignedFeature(dotFeatureCount_);
-        dotScalarOutput_ = true;
-        if constexpr (IsFp32) {
-            if (reduceSize_ % 8 == 0 && localFeatureStride_ / 8 < 256 && dotFeatureStride_ / 8 < 256) {
-                AscendC::PipeBarrier<PIPE_V>();
-                auto temp = dotTempBuf_.Get<T>();
-                uint32_t inputOffset = 0;
-                for (uint32_t group = 0; group < dotFeatureCount_; ++group) {
-                    const uint32_t count = static_cast<uint32_t>(Min(featureCount_ - inputOffset, reduceSize_ - (featureBegin_ + inputOffset) % reduceSize_));
-                    for (uint32_t offset = 0; offset < count; offset += 64) {
-                        const uint32_t chunk = static_cast<uint32_t>(Min(count - offset, 64));
-                        if (offset == 0) {
-                            AscendC::WholeReduceSum<T, true>(out[group], products[inputOffset], chunk, edgeCount, dotFeatureStride_, 1, localFeatureStride_ / 8);
-                        } else {
-                            AscendC::WholeReduceSum<T, true>(temp[group % 8], products[inputOffset + offset], chunk, edgeCount, 8, 1, localFeatureStride_ / 8);
-                            AscendC::PipeBarrier<PIPE_V>();
-                            const uint8_t stride = static_cast<uint8_t>(dotFeatureStride_ / 8);
-                            uint64_t mask[2] = {1ULL << (group % 8), 0};
-                            const uint32_t blockBegin = group / 8 * 8;
-                            AscendC::Add<T, true>(out[blockBegin], out[blockBegin], temp, mask, static_cast<uint8_t>(edgeCount), AscendC::BinaryRepeatParams{1, 1, 1, stride, stride, 1});
-                            AscendC::PipeBarrier<PIPE_V>();
-                        }
-                    }
-                    inputOffset += count;
-                }
-                dotScalarOutput_ = false;
+        // 有源节点时，需要设置 repeat，BinaryRepeatParams里面的参数类型都是 uint8_t，stride 不能超过 255 个块。
+        if (localFeatureStride_ / 8 < 256) {
+            const uint8_t strideBlocks = static_cast<uint8_t>(localFeatureStride_ / 8);
+            const AscendC::BinaryRepeatParams repeatParams = {1, 1, 1, strideBlocks, 0, static_cast<uint8_t>(BothOperandsUseSource ? 0 : strideBlocks)};
+            AscendC::SetMaskNorm();
+            AscendC::SetVectorMask<float>(static_cast<int32_t>(outFeatureLength_ < 64 ? outFeatureLength_ : 64));
+            const uint32_t fullVectorFeatures = outFeatureLength_ / 64 * 64;
+            for (uint32_t featureIndex = 0; featureIndex < fullVectorFeatures; featureIndex += 64) {
+                VectorCompute(out[featureIndex], lhs[featureIndex], rhs[featureIndex], 64, static_cast<uint8_t>(edgeCount), repeatParams);
             }
-            if (dotScalarOutput_ || firstOffset != 0) {
-                AscendC::SetFlag<AscendC::HardEvent::V_S>(dotVectorToScalarEvent_);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(dotVectorToScalarEvent_);
+            const uint32_t tailFeatures = outFeatureLength_ - fullVectorFeatures;
+            if (tailFeatures != 0) {
+                if (fullVectorFeatures != 0) AscendC::SetVectorMask<float>(static_cast<int32_t>(tailFeatures));
+                VectorCompute(out[fullVectorFeatures], lhs[fullVectorFeatures], rhs[fullVectorFeatures], tailFeatures, static_cast<uint8_t>(edgeCount), repeatParams);
+                if (fullVectorFeatures != 0) AscendC::SetVectorMask<float>(64);
             }
-        }
-        if (dotScalarOutput_) {
-            for (uint32_t row = 0; row < edgeCount; ++row) {
-                uint32_t inputOffset = 0;
-                for (uint32_t group = 0; group < dotFeatureCount_; ++group) {
-                    const uint32_t count = static_cast<uint32_t>(Min(featureCount_ - inputOffset, reduceSize_ - (featureBegin_ + inputOffset) % reduceSize_));
-                    T sum = 0;
-                    const uint32_t base = row * localFeatureStride_ + inputOffset;
-                    if constexpr (IsFp32) {
-                        // Vector reductions require a 32-byte aligned UB source.
-                        uint32_t k = 0;
-                        for (; k < count && (base + k) % 8; ++k) sum += products.GetValue(base + k);
-                        auto reduced = dotTempBuf_.Get<float>();
-                        for (; k < count; k += 64) {
-                            const uint32_t lanes = count - k < 64 ? count - k : 64;
-                            ft::Fence<AscendC::HardEvent::S_V>();
-                            AscendC::WholeReduceSum<float, true>(reduced, products[base + k], lanes, 1, 1, 1, 8);
-                            ft::Fence<AscendC::HardEvent::V_S>();
-                            sum += reduced.GetValue(0);
-                        }
-                    } else {
-                        for (uint32_t k = 0; k < count; ++k)
-                            sum = AddFp64Bits(sum, products.GetValue(base + k));
-                    }
-                    out.SetValue(row * dotFeatureStride_ + group, sum);
-                    inputOffset += count;
-                }
-            }
-        }
-        if (firstOffset != 0) {
-            const uint32_t outputWidth = outFeatureSize_ / reduceSize_;
-            // Use MTE2 rather than scalar GM reads: MTE3 writes do not invalidate
-            // the scalar data cache when a head spans three or more tiles.
-            auto previousTile = dotTempBuf_.Get<T>();
-            constexpr uint32_t previousStride = 32 / sizeof(T);
-            for (uint32_t row = 0; row < edgeCount; ++row)
-                CopyFeatureRow(previousTile[row * previousStride], outGm_,
-                    GetOutputEdge(csrEdge, row) * outputWidth + featureBegin_ / reduceSize_, 1, previousStride);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(dotMte2ToScalarEvent_);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(dotMte2ToScalarEvent_);
-            for (uint32_t row = 0; row < edgeCount; ++row) {
-                const T previous = previousTile.GetValue(row * previousStride);
-                const T partial = out.GetValue(row * dotFeatureStride_);
-                if constexpr (IsFp32) out.SetValue(row * dotFeatureStride_, previous + partial);
-                else out.SetValue(row * dotFeatureStride_, AddFp64Bits(previous, partial));
-            }
-            dotScalarOutput_ = true;
-        }
-    }
-    __aicore__ inline void CopyOutDot(const AscendC::LocalTensor<T> &data, uint64_t csrEdge, uint32_t edgeCount) {
-        const uint32_t outputWidth = outFeatureSize_ / reduceSize_;
-        const uint32_t outputBegin = featureBegin_ / reduceSize_;
-        if constexpr (!HasEdgeMap) {
-            if (outputBegin == 0 && dotFeatureCount_ == outputWidth && dotFeatureStride_ == outputWidth) {
-                AscendC::DataCopyPad(outGm_[csrEdge * outputWidth], data,
-                    AscendC::DataCopyExtParams{1, edgeCount * outputWidth * static_cast<uint32_t>(sizeof(T)), 0, 0, 0});
-                return;
-            }
-            const uint32_t rowGapBytes = (outputWidth - dotFeatureCount_) * sizeof(T);
-            AscendC::DataCopyPad(outGm_[csrEdge * outputWidth + outputBegin], data,
-                AscendC::DataCopyExtParams{static_cast<uint16_t>(edgeCount), dotFeatureCount_ * static_cast<uint32_t>(sizeof(T)), 0, rowGapBytes, 0});
-        } else {
-            for (uint32_t row = 0; row < edgeCount; ++row)
-                AscendC::DataCopyPad(outGm_[GetOutputEdge(csrEdge, row) * outputWidth + outputBegin], data[row * dotFeatureStride_],
-                    AscendC::DataCopyExtParams{1, dotFeatureCount_ * static_cast<uint32_t>(sizeof(T)), 0, 0, 0});
-        }
-    }
-    __aicore__ inline void CopyOut(const AscendC::LocalTensor<T> &data, uint64_t csrEdge, uint32_t edgeCount) {
-        if constexpr (!HasEdgeMap) {
-            if (featureBegin_ == 0 && featureCount_ == outFeatureSize_ && featureCount_ == localFeatureStride_) {
-                AscendC::DataCopyPad(outGm_[csrEdge * outFeatureSize_], data, AscendC::DataCopyExtParams{1, edgeCount * featureCount_ * static_cast<uint32_t>(sizeof(T)), 0, 0, 0});
-                return;
-            }
-            const uint64_t rowGapBytes = (static_cast<uint64_t>(outFeatureSize_) - featureCount_) * sizeof(T);
-            AscendC::DataCopyPad(outGm_[csrEdge * outFeatureSize_ + featureBegin_], data, AscendC::DataCopyExtParams{static_cast<uint16_t>(edgeCount), featureCount_ * static_cast<uint32_t>(sizeof(T)), 0, static_cast<uint32_t>(rowGapBytes), 0});
             return;
         }
         for (uint32_t i = 0; i < edgeCount; ++i) {
-            uint64_t outputEdge = csrEdge + i;
-            if constexpr (HasEdgeMap) outputEdge = static_cast<uint64_t>(edgeMapLocal_.GetValue(csrEdge - indicesCacheBegin_ + i));
-            AscendC::DataCopyPad(outGm_[outputEdge * outFeatureSize_ + featureBegin_], data[i * localFeatureStride_], AscendC::DataCopyExtParams{1, featureCount_ * static_cast<uint32_t>(sizeof(T)), 0, 0, 0});
+            VectorCompute(out[i * localFeatureStride_], lhs, rhs[BothOperandsUseSource ? 0 : i * localFeatureStride_], outFeatureLength_);
+        }
+    }
+    __aicore__ inline uint64_t GetOutputEdge(uint64_t edgeIndex, uint32_t row) const {
+        if constexpr (HasEdgeMap) return static_cast<uint64_t>(edgeMapLocal_.GetValue(edgeIndex - ubEdgeBegin_ + row));
+        return edgeIndex + row;
+    }
+    static constexpr uint32_t FloatsPerBlock = BlockBytes / sizeof(float);
+    enum class DotReduction { Scalar, Strided, Packed };
+
+
+    // 同时归约多行。group 是该和在输出行中的列号，输入从当前组的第一个乘积开始。
+    template <bool Packed>
+    __aicore__ inline void ReduceDotVectors(const AscendC::LocalTensor<float> &out, const AscendC::LocalTensor<float> &products, uint32_t group, uint32_t dotReduceLength, uint32_t repeatTime, uint32_t inputStrideBlocks, uint32_t outputStride) {
+        AscendC::WholeReduceSum<float, true>(out[group], products, Min(dotReduceLength, DotReduceRepeatFloats), repeatTime, outputStride, 1, inputStrideBlocks);
+        if (dotReduceLength <= DotReduceRepeatFloats) return;
+        auto temp = dotTempBuf_.Get<float>();
+        const uint32_t floatIndex = group % FloatsPerBlock;
+        // 对于 packed 模式，可能一次性无法将所有的 dotReduceLength 归约完，需要分批次进行，然后相加。
+        for (uint32_t offset = DotReduceRepeatFloats; offset < dotReduceLength; offset += DotReduceRepeatFloats) {
+            const uint32_t reduceLength = static_cast<uint32_t>(Min(dotReduceLength - offset, DotReduceRepeatFloats));
+            AscendC::WholeReduceSum<float, true>(temp[floatIndex], products[offset], reduceLength, repeatTime, Packed ? 1 : FloatsPerBlock, 1, inputStrideBlocks);
+            AscendC::PipeBarrier<PIPE_V>();
+            if constexpr (Packed) {
+                AscendC::Add(out, out, temp, repeatTime);
+                if (offset + DotReduceRepeatFloats >= dotReduceLength) return;
+            } else {
+                // Add 需要块对齐的起点，只累加每行中属于当前组的一个元素。
+                uint64_t mask[2] = {1ULL << floatIndex, 0};
+                const uint8_t stride = static_cast<uint8_t>(outputStride / FloatsPerBlock);
+                auto block = out[group - floatIndex];
+                AscendC::Add<float, true>(block, block, temp, mask, repeatTime, AscendC::BinaryRepeatParams{1, 1, 1, stride, stride, 1});
+            }
+            AscendC::PipeBarrier<PIPE_V>();
         }
     }
 
-    AscendC::GlobalTensor<T> lhsGm_, rhsGm_, outGm_;
+    __aicore__ inline void DotReduce(const AscendC::LocalTensor<float> &out, const AscendC::LocalTensor<float> &products, uint32_t edgeCount) {
+        if (dotReduction_ == DotReduction::Scalar) {
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(dotVectorToScalarEvent_);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(dotVectorToScalarEvent_);
+        } else {
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        if (dotReduction_ == DotReduction::Packed) {
+            uint32_t remainingReduce = edgeCount * dotFeatureCount_;
+            // 一次最多 255 个 repeat，取 8 的倍数使下一批 Add 的起点对齐。
+            constexpr uint32_t reduceBatchSize = 255 / FloatsPerBlock * FloatsPerBlock;
+            uint32_t begin = 0;
+            while (remainingReduce > 255) {
+                ReduceDotVectors<true>(out[begin], products[begin * dotReduceLength_], 0, dotReduceLength_, reduceBatchSize, dotReduceLength_ / FloatsPerBlock, 1);
+                AscendC::PipeBarrier<PIPE_V>();
+                remainingReduce -= reduceBatchSize;
+                begin += reduceBatchSize;
+            }
+            ReduceDotVectors<true>(out[begin], products[begin * dotReduceLength_], 0, dotReduceLength_, remainingReduce, dotReduceLength_ / FloatsPerBlock, 1);
+            return;
+        }
+        for (uint32_t group = 0; group < dotFeatureCount_; ++group) {
+            const uint32_t inputOffset = group * dotReduceLength_;
+            if (dotReduction_ == DotReduction::Strided) {
+                ReduceDotVectors<false>(out, products[inputOffset], group, dotReduceLength_, edgeCount, localFeatureStride_ / FloatsPerBlock, dotFeatureStride_);
+            } else {
+                for (uint32_t row = 0; row < edgeCount; ++row) {
+                    const uint32_t begin = row * localFeatureStride_ + inputOffset;
+                    float sum = 0;
+                    for (uint32_t k = 0; k < dotReduceLength_; ++k) sum += products.GetValue(begin + k);
+                    out.SetValue(row * dotFeatureStride_ + group, sum);
+                }
+            }
+        }
+    }
+    __aicore__ inline void CopyOutputRows(const AscendC::LocalTensor<float> &data, uint64_t edgeIndex, uint32_t edgeCount, uint32_t width, uint32_t stride) {
+        const uint32_t rowBytes = width * sizeof(float);
+        if constexpr (!HasEdgeMap) {
+            const AscendC::DataCopyExtParams copyParams = width == stride  ? AscendC::DataCopyExtParams{1, edgeCount * rowBytes, 0, 0, 0} : AscendC::DataCopyExtParams{static_cast<uint16_t>(edgeCount), rowBytes, 0, 0, 0};
+            AscendC::DataCopyPad(outGm_[edgeIndex * width], data, copyParams);
+        } else {
+            for (uint32_t row = 0; row < edgeCount; ++row) {
+                AscendC::DataCopyPad(outGm_[GetOutputEdge(edgeIndex, row) * width], data[row * stride], AscendC::DataCopyExtParams{1, rowBytes, 0, 0, 0});
+            }
+        }
+    }
+
+    AscendC::GlobalTensor<float> lhsGm_, rhsGm_, outGm_;
     AscendC::GlobalTensor<IdType> indptrGm_, indicesGm_, edgeMapGm_;
     AscendC::GlobalTensor<int64_t> lhsOffsetsGm_, rhsOffsetsGm_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> lhsBuf_, rhsBuf_, indptrBuf_, indicesBuf_, edgeMapBuf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> broadcastTempBuf_, lhsOffsetBuf_, rhsOffsetBuf_;
-    AscendC::LocalTensor<T> lhsLocal_, rhsLocal_;
+    AscendC::LocalTensor<float> lhsLocal_, rhsLocal_;
     AscendC::LocalTensor<IdType> indptrLocal_, indicesLocal_, edgeMapLocal_;
-    BroadcastPlan lhsBroadcastPlan_, rhsBroadcastPlan_;
-    uint64_t numRows_, edgeBegin_, edgeEnd_;
-    uint64_t indicesCacheBegin_ = 0, edgeCacheEnd_ = 0;  // 一次性无法将边所有 indice Copy 进去，每次只能 Copy 一部分
+    uint64_t numRows_, blockEdgeBegin_, blockEdgeEnd_;
+    uint64_t ubEdgeBegin_ = 0, ubEdgeEnd_ = 0;  // 一次性无法将边所有 indice Copy 进去，每次只能 Copy 一部分
     uint64_t indptrCacheBegin_ = 0, indptrCacheEnd_ = 0;  // 一次性无法将边所有 indptr Copy 进去，每次只能 Copy 一部分
-    uint32_t tileEdges_;           // 单个计算 tile 的最大边数。
-    uint32_t outFeatureSize_;      // 每条边的逐元素计算长度，dot 归约后除以 reduceSize_。
-    uint32_t tileFeatureSize_;     // CPU 按 32B 对齐的特征 tile 容量。
-    uint32_t featureBegin_;        // 当前特征块在完整输出行中的起始下标。
-    uint32_t featureCount_;        // 当前特征块的实际特征数。
-    uint32_t localFeatureStride_;  // 当前特征块在 UB 中每行对齐后的元素数。
-    uint32_t lhsFeatureSize_, rhsFeatureSize_;
-    uint32_t lhsSlotElements_, rhsSlotElements_;  // 每个双缓冲槽占用的元素数。
-    uint32_t indexCacheEdges_;         // 一次缓存 indices/edge_map 的最大边数。
-    uint32_t tempFeatureCapacity_;   // 广播 temp 每行的最大输入特征数。
-    int32_t mte2ToVectorEvents_[BufferCount];
-    int32_t mte2ToScalarEvents_[BufferCount];
-    int32_t vectorToMte3Events_[BufferCount];
-    int32_t scalarToMte3Events_[BufferCount];
-    int32_t mte3ToScalarEvents_[BufferCount];
+    uint32_t tileEdgeNum_;          // 单个计算 tile 的最大边数。
+    uint32_t sourceRowsPerTile_;    // 单个 tile 可加载的最大源节点行数。
+    uint32_t outFeatureLength_;     // 每条边逐元素计算的长度，dot 归约之前的长度。
+    uint32_t localFeatureStride_;   // UB 中完整特征行对齐后的步长。
+    uint32_t lhsFeatureLength_, rhsFeatureLength_;
+    uint32_t lhsTileElements_, rhsTileElements_;  // 每个双缓冲槽占用的元素数。
+    uint32_t tileEdgeIndexCapacity_;         // 一次缓存 indices/edge_map 的最大边数。
+    int32_t mte2ToVectorEvents_[BufferNum];
+    int32_t vectorToMte3Events_[BufferNum];
+    int32_t mte3ToScalarEvents_[BufferNum];
     int32_t mte2ToScalarMetadataEvent_;
     int32_t mte2ToScalarOffsetsEvent_, scalarToVectorOffsetsEvent_;
-    int32_t scalarToVectorInputsEvent_;
     int32_t mte2ToVectorBroadcastEvent_, vectorToMte2BroadcastEvent_;
-    int32_t mte2ToScalarFeatureDrainEvent_;
-    bool hasLhsOffset_, hasRhsOffset_;
     SDDMMCsrOp operation_;
-    uint32_t reduceSize_, dotOutElementsPerTile_, dotFeatureCount_, dotFeatureStride_;
-    bool dotScalarOutput_ = false;
+    uint32_t dotReduceLength_, dotOutElementsPerTile_, dotFeatureCount_, dotFeatureStride_;
+    DotReduction dotReduction_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> dotOutBuf_, dotTempBuf_;
-    int32_t dotVectorToScalarEvent_, dotScalarToMte3Event_, dotMte3ToScalarEvent_, dotMte2ToScalarEvent_;
+    int32_t dotVectorToScalarEvent_, dotScalarToMte3Event_;
 };
 
-// All operations share the same entry points and select from tiling.operation.
-#define SDDMMCSR_ENTRY(Name, StorageType, IdType, LhsTarget, RhsTarget, UseBroadcast, HasEdgeMap) \
+#define SDDMMCSR_ENTRY(Name, IdType, LhsTarget, RhsTarget, UseBroadcast, HasEdgeMap) \
   extern "C" __global__ __aicore__ void Name( \
       GM_ADDR indptr, GM_ADDR indices, GM_ADDR lhs, GM_ADDR rhs, \
       GM_ADDR edgeMap, GM_ADDR lhsOffset, GM_ADDR rhsOffset, GM_ADDR out, \
@@ -831,17 +584,14 @@ private:
     for (uint32_t i = 0; i < sizeof(tilingData) / sizeof(uint32_t); ++i) \
       words[i] = tilingGm.GetValue(i); \
     AscendC::TPipe pipe; \
-    SDDMMCsrKernel<StorageType, IdType, LhsTarget, RhsTarget, UseBroadcast, HasEdgeMap> kernel; \
+    SDDMMCsrKernel<IdType, LhsTarget, RhsTarget, UseBroadcast, HasEdgeMap> kernel; \
     kernel.Run(pipe, indptr, indices, lhs, rhs, edgeMap, lhsOffset, rhsOffset, out, tilingData); \
   }
 
-#define SDDMMCSR_ENTRIES(Key, Lhs, Rhs, Bcast, Map) \
-  SDDMMCSR_ENTRY(sddmm_csr_f32_i32_##Key, float, int32_t, Lhs, Rhs, Bcast, Map) \
-  SDDMMCSR_ENTRY(sddmm_csr_f32_i64_##Key, float, int64_t, Lhs, Rhs, Bcast, Map) \
-  SDDMMCSR_ENTRY(sddmm_csr_f64_i32_##Key, uint64_t, int32_t, Lhs, Rhs, Bcast, Map) \
-  SDDMMCSR_ENTRY(sddmm_csr_f64_i64_##Key, uint64_t, int64_t, Lhs, Rhs, Bcast, Map)
+#define SDDMMCSR_F32_ENTRIES(Key, Lhs, Rhs, Bcast, Map) \
+  SDDMMCSR_ENTRY(sddmm_csr_f32_i32_##Key, int32_t, Lhs, Rhs, Bcast, Map) \
+  SDDMMCSR_ENTRY(sddmm_csr_f32_i64_##Key, int64_t, Lhs, Rhs, Bcast, Map)
+SDDMMCSR_FOR_EACH_KEY(SDDMMCSR_F32_ENTRIES)
 
-SDDMMCSR_FOR_EACH_KEY(SDDMMCSR_ENTRIES)
-
-#undef SDDMMCSR_ENTRIES
+#undef SDDMMCSR_F32_ENTRIES
 #undef SDDMMCSR_ENTRY
