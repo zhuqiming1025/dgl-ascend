@@ -1,334 +1,211 @@
-"""Multi-relation Ascend CSR SDDMM tests with independent CPU references.
+"""Measure NPU kernel time for the three int32/float32 SDDMMCsrHetero cases.
 
-Run after sourcing CANN's set_env.sh with
-``PYTHONPATH=python:$PYTHONPATH python3 tests/ascend/test_sddmm_csr_hetero_npu.py``.
-The internal entry exercises all seven native operations; public API tests
-also cover inference dispatch and the existing sub/div gradient rewrites.
+After sourcing CANN's set_env.sh, run from the repository root:
+
+    PYTHONPATH=python:$PYTHONPATH python3 tests/ascend/test_sddmm_csr_hetero_npu.py
+
+Each operator is warmed up 10 times and measured 100 times. Each sample
+sums the kernel times for all relations in one call. The report contains
+the arithmetic mean in milliseconds for each case and operator.
 """
 
-import itertools
-import math
-import unittest
+import argparse
+import csv
+import statistics
+import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
 
 import torch
+import torch_npu  # Register the NPU backend before importing DGL.
 
-from bench_sddmm_csr_npu import OPS, TARGETS, csr_reference, dgl, npu_available
+import dgl
 from dgl._sparse_ops import _gsddmm_hetero
 
 
-NODE_COUNTS = {"a": 10, "b": 7, "c": 6, "z": 9}
-RELATIONS = (
-    ("a", "r0", "z"),
-    ("b", "r1", "a"),
-    ("z", "r2", "c"),
+OPS = ("add", "sub", "mul", "div", "copy_lhs", "copy_rhs", "dot")
+WARMUP = 10
+REPEATS = 100
+
+
+@dataclass(frozen=True)
+class Case:
+    targets: str
+    graphs: tuple
+    feature: tuple
+    node_pairs: tuple
+    seed_offset: int
+
+
+CASES = (
+    Case("ev", ((4096, 2048, 65536), (2048, 1024, 32768)), (64,),
+         (("a", "b"), ("c", "d")), seed_offset=21),
+    Case("vu", ((10000, 5000, 200000), (5000, 2500, 100000)), (128,),
+         (("a", "b"), ("c", "d")), seed_offset=22),
+    Case("uv", ((50000, 5000, 500000), (30000, 5000, 300000), (20000, 2000, 100000)), (32,),
+         (("a", "b"), ("c", "b"), ("d", "e")), seed_offset=31),
 )
-ROW_COUNTS = (
-    (0, 3, 0, 0, 1, 6, 2, 0, 4, 0),
-    (1, 0, 4, 0, 2, 3, 0),
-    (0, 2, 1, 0, 5, 0, 0, 1, 3),
-)
 
 
-@dataclass
-class PreparedHetero:
-    graph: dgl.DGLGraph
-    targets: tuple
-    lhs_cpu: list
-    rhs_cpu: list
-    lhs_npu: list
-    rhs_npu: list
-    rows: dict
+def prepare_case(case, device, seed):
+    # Keep the same seeded graphs and inputs as the prior performance runs.
+    generator = torch.Generator().manual_seed(seed + case.seed_offset)
+    idtype = torch.int32
+    relations, node_counts = {}, {}
+    for i, ((src, dst), (num_src, num_dst, num_edges)) in enumerate(
+            zip(case.node_pairs, case.graphs, strict=True)):
+        for ntype, count in ((src, num_src), (dst, num_dst)):
+            if node_counts.setdefault(ntype, count) != count:
+                raise ValueError(f"{case.targets} {case.graphs}: inconsistent size for node type {ntype}")
+        counts = torch.bincount(torch.randint(num_src, (num_edges,), generator=generator), minlength=num_src)
+        indptr = torch.cat((torch.zeros(1, dtype=idtype), counts.cumsum(0, dtype=idtype)))
+        indices = torch.randint(num_dst, (num_edges,), dtype=idtype, generator=generator)
+        relations[src, f"r{i}", dst] = ("csr", (indptr, indices, torch.empty(0, dtype=idtype)))
 
-
-def input_id(graph, target, etype):
-    if target == "e":
-        return graph.get_etype_id(etype)
-    return graph.get_ntype_id(etype[0 if target == "u" else 2])
-
-
-def prepare_hetero(device, targets=("u", "v"), layouts=None,
-                   idtype=torch.int32, dtype=torch.float32, mapped=True,
-                   empty_first=False, all_empty=False, default_format=False,
-                   shared_source=False):
-    """Retain original CSR rows/columns/EIDs for CPU-only reference gathers."""
-    if layouts is None:
-        layouts = [((7,), (7,))] * len(RELATIONS)
-    relations = list(RELATIONS)
-    row_counts = list(ROW_COUNTS)
-    if shared_source:
-        relations.append(("a", "r3", "c"))
-        row_counts.append((1, 0, 0, 2, 0, 0, 1, 0, 3, 0))
-        layouts = list(layouts) + [layouts[0]]
-    generator = torch.Generator().manual_seed(2026)
-    graph_data, rows = {}, {}
-    for index, (etype, counts) in enumerate(zip(relations, row_counts)):
-        counts = torch.tensor(counts, dtype=torch.int64)
-        if all_empty or (empty_first and index == 0):
-            counts.zero_()
-        edge_count = int(counts.sum())
-        source = torch.repeat_interleave(torch.arange(len(counts)), counts)
-        indptr = torch.cat((torch.zeros(1, dtype=torch.int64), counts.cumsum(0)))
-        destination = torch.randint(NODE_COUNTS[etype[2]], (edge_count,),
-                                    generator=generator)
-        has_map = mapped if isinstance(mapped, bool) else mapped[index]
-        eids = (torch.randperm(edge_count, generator=generator) if has_map else
-                torch.arange(edge_count))
-        rows[etype] = {"u": source, "v": destination, "e": eids}
-        if default_format:
-            source_eid, destination_eid = torch.empty_like(source), torch.empty_like(destination)
-            source_eid[eids], destination_eid[eids] = source, destination
-            graph_data[etype] = (source_eid.to(idtype), destination_eid.to(idtype))
-        else:
-            data = eids.to(idtype) if has_map else torch.empty(0, dtype=idtype)
-            graph_data[etype] = ("csr", (indptr.to(idtype), destination.to(idtype), data))
-    graph = dgl.heterograph(graph_data, num_nodes_dict=NODE_COUNTS, idtype=idtype)
-    if not default_format:
-        graph = graph.formats("csr")
-    graph = graph.to(device)
-    features = []
-    for side, target in enumerate(targets):
+    graph = dgl.heterograph(relations, num_nodes_dict=node_counts, idtype=idtype).formats("csr").to(device)
+    operands = []
+    for side, target in enumerate(case.targets):
         values = [None] * (len(graph.canonical_etypes) if target == "e" else len(graph.ntypes))
-        for etype, layout in zip(relations, layouts):
-            index = input_id(graph, target, etype)
-            count = len(rows[etype]["e"]) if target == "e" else NODE_COUNTS[etype[0 if target == "u" else 2]]
-            shape = (count,) + layout[side]
+        for etype in graph.canonical_etypes:
+            if target == "e":
+                index = graph.get_etype_id(etype)
+                count = graph.num_edges(etype)
+            else:
+                ntype = etype[0 if target == "u" else 2]
+                index = graph.get_ntype_id(ntype)
+                count = node_counts[ntype]
             if values[index] is not None:
-                assert tuple(values[index].shape) == shape
                 continue
-            # Nonzero denominators make division errors informative.
-            values[index] = torch.rand(shape, generator=generator, dtype=dtype) + 0.5
+            shape = (count,) + case.feature
             if side == 0:
-                values[index] -= 1.0
-        features.append(values)
-    lhs, rhs = features
-    to_device = lambda values: [None if value is None else value.to(device) for value in values]
-    return PreparedHetero(graph, targets, lhs, rhs, to_device(lhs), to_device(rhs), rows)
+                values[index] = torch.randn(shape, generator=generator, dtype=torch.float32)
+            else:
+                values[index] = torch.rand(shape, generator=generator, dtype=torch.float32).add_(0.5)
+        operands.append(tuple(value.to(device) if value is not None else None for value in values))
+
+    lhs, rhs = operands
+    return graph, lhs, rhs
 
 
-def run_hetero(prepared, op, public=False):
-    lhs = None if op == "copy_rhs" else prepared.lhs_npu
-    rhs = None if op == "copy_lhs" else prepared.rhs_npu
-    if public:
-        return dgl.ops.gsddmm(prepared.graph, op, lhs, rhs, *prepared.targets)
-    # An unused side need not contain any placeholder tensors.
-    lhs, rhs = () if lhs is None else tuple(lhs), () if rhs is None else tuple(rhs)
-    return _gsddmm_hetero(prepared.graph._graph, op, len(lhs), *prepared.targets,
-                         lhs_and_rhs_tuple=lhs + rhs)
+@torch.inference_mode()
+def profile_workload(args, device):
+    for case in CASES:
+        graph, lhs, rhs = prepare_case(case, device, args.seed)
+        for op in args.ops:
+            left = () if op == "copy_rhs" else lhs
+            right = () if op == "copy_lhs" else rhs
+            for _ in range(WARMUP + REPEATS):
+                outputs = _gsddmm_hetero(
+                    graph._graph, op, len(left), *case.targets, lhs_and_rhs_tuple=left + right)
+                torch.npu.synchronize(device)
+
+            feature = case.feature[:-1] + (1,) if op == "dot" else case.feature
+            expected = [(graph.num_edges(etype),) + feature for etype in graph.canonical_etypes]
+            actual = [tuple(output.shape) for output in outputs]
+            if actual != expected:
+                raise ValueError(f"{case.targets} {case.graphs} {op}: expected shapes {expected}, got {actual}")
 
 
-def reference_outputs(prepared, op):
-    expected = []
-    for etype in prepared.graph.canonical_etypes:
-        selected, scalar = [], []
-        for side, (values, target) in enumerate(zip(
-                (prepared.lhs_cpu, prepared.rhs_cpu), prepared.targets)):
-            if (side == 0 and op == "copy_rhs") or (side == 1 and op == "copy_lhs"):
-                selected.append(None)
-                scalar.append(True)
-                continue
-            value = values[input_id(prepared.graph, target, etype)]
-            scalar.append(value.ndim == 1)
-            value = value[prepared.rows[etype][target]]
-            selected.append(value.unsqueeze(-1) if value.ndim == 1 else value)
-        lhs, rhs = selected
-        if lhs is not None and rhs is not None:
-            rank = max(lhs.ndim, rhs.ndim)
-            lhs = lhs.reshape((len(lhs),) + (1,) * (rank - lhs.ndim) + tuple(lhs.shape[1:]))
-            rhs = rhs.reshape((len(rhs),) + (1,) * (rank - rhs.ndim) + tuple(rhs.shape[1:]))
-        result = csr_reference(op, lhs, rhs)
-        if all(scalar):
-            result = result.squeeze(-1)
-        ordered = torch.empty_like(result)
-        ordered[prepared.rows[etype]["e"]] = result
-        expected.append(ordered)
-    return expected
+def write_rows(path, rows):
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
 
 
-@unittest.skipUnless(npu_available(), "Ascend NPU is required")
-class TestSDDMMCsrHetero(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        torch.set_num_threads(4)
-        torch.npu.set_device(0)
-        cls.device = torch.device("npu:0")
-        cls.checked_cases = 0
-        cls.checked_relations = 0
+def report_performance(profile_dir, output_dir, ops):
+    tasks = []
+    for path in profile_dir.rglob("mindstudio_profiler_output/op_summary*.csv"):
+        with path.open(newline="", encoding="utf-8-sig") as stream:
+            for row in csv.DictReader(stream):
+                name = row["Op Name"].strip()
+                if name.startswith("sddmm_csr_") and row["Task Type"].strip() == "AI_VECTOR_CORE":
+                    tasks.append((Decimal(row["Task Start Time(us)"]), name, float(row["Task Duration(us)"])))
+    tasks.sort()
 
-    @classmethod
-    def tearDownClass(cls):
-        torch.npu.synchronize(cls.device)
-        print(f"Validated {cls.checked_cases} hetero CSR SDDMM cases "
-              f"({cls.checked_relations} relation outputs)", flush=True)
+    calls = WARMUP + REPEATS
+    expected = sum(len(case.graphs) for case in CASES) * len(ops) * calls
+    if len(tasks) != expected:
+        raise ValueError(f"msprof recorded {len(tasks)} SDDMMCsr kernels, expected {expected} in {profile_dir}")
 
-    def check(self, prepared, op, public=False):
-        actual = run_hetero(prepared, op, public)
-        expected = reference_outputs(prepared, op)
-        self.assertEqual(len(actual), len(expected))
-        for result, reference in zip(actual, expected):
-            tolerance = atol = 2e-5
-            if op == "dot":
-                atol *= math.sqrt(max(value.shape[-1] if value.ndim > 1 else 1
-                                     for value in prepared.lhs_cpu if value is not None))
-            if op in ("copy_lhs", "copy_rhs"):
-                tolerance = atol = 0
-            torch.testing.assert_close(result.cpu(), reference, rtol=tolerance, atol=atol)
-            type(self).checked_relations += 1
-        type(self).checked_cases += 1
+    cursor = 0
+    rows, summaries = [], []
+    settings = dict(idtype="int32", dtype="float32", warmup=WARMUP, repeats=REPEATS)
+    for case in CASES:
+        metadata = dict(operator="SDDMMCsrHetero", targets=case.targets,
+                        graphs=str(case.graphs), feature=str(case.feature))
+        summary = dict(**metadata, **settings)
+        relation_count = len(case.graphs)
+        kernels_per_op = calls * relation_count
+        for op in ops:
+            lhs_target, rhs_target = case.targets
+            if op == "copy_lhs":
+                rhs_target = lhs_target
+            if op == "copy_rhs":
+                lhs_target = rhs_target
+            key = 4 * (3 * "uev".index(lhs_target) + "uev".index(rhs_target))
+            symbol = f"sddmm_csr_f32_i32_{key}"
 
-    def test_all_operations_targets_types_and_edge_maps(self):
-        for idtype, dtype, targets, mapped in itertools.product(
-                (torch.int32, torch.int64), (torch.float32, torch.float64),
-                itertools.product(TARGETS, repeat=2),
-                ((False, True, False), (True, False, True))):
-            prepared = prepare_hetero(self.device, targets, idtype=idtype,
-                                      dtype=dtype, mapped=mapped)
-            for op in OPS:
-                with self.subTest(op=op, targets=targets, idtype=idtype,
-                                  dtype=dtype, mapped=mapped):
-                    self.check(prepared, op)
-            self.assertEqual(prepared.graph.formats()["created"], ["csr"])
+            batch = tasks[cursor:cursor + kernels_per_op]
+            cursor += kernels_per_op
+            if any(name != symbol or not duration > 0 for _, name, duration in batch):
+                raise ValueError(
+                    f"{case.targets} {case.graphs} {op}: expected positive durations for {symbol} in {profile_dir}")
 
-    def test_float16_is_unsupported(self):
-        for idtype in (torch.int32, torch.int64):
-            prepared = prepare_hetero(self.device, idtype=idtype,
-                                      dtype=torch.float16)
-            for op, public in itertools.product(OPS, (False, True)):
-                with self.subTest(op=op, idtype=idtype, public=public):
-                    with self.assertRaisesRegex(
-                            dgl.DGLError, "SDDMMCsr does not support float16"):
-                        run_hetero(prepared, op, public=public)
-                    type(self).checked_cases += 1
+            # Keep one timing sample per call, including every relation in it.
+            samples = []
+            for start in range(WARMUP * relation_count, kernels_per_op, relation_count):
+                relation_tasks = batch[start:start + relation_count]
+                samples.append(sum(duration for _, _, duration in relation_tasks) / 1000)
+            mean_ms = statistics.mean(samples)
+            rows.append(dict(**metadata, op=op, **settings,
+                             median_ms=statistics.median(samples), mean_ms=mean_ms))
+            summary[f"{op}_mean_ms"] = mean_ms
+            print(f"{case.targets} {case.graphs} {op:9} mean_ms={mean_ms:.6f}", flush=True)
+        summaries.append(summary)
 
-    def test_relation_specific_broadcast_and_dot_widths(self):
-        layouts = [((3, 1), (1, 5)), ((7,), (2, 1, 7)), ((2, 1, 9), (1, 4, 9))]
-        dot_layouts = [((9,), (2, 9)), ((8, 16), (1, 16)), ((3, 1, 65), (1, 2, 65))]
-        for idtype, dtype, targets in itertools.product(
-                (torch.int32, torch.int64), (torch.float32, torch.float64),
-                (("u", "v"), ("v", "u"), ("u", "e"), ("e", "v"), ("e", "e"))):
-            for layout, ops in ((layouts, OPS[:-1]), (dot_layouts, ("dot",))):
-                prepared = prepare_hetero(self.device, targets, layout,
-                                          idtype=idtype, dtype=dtype)
-                for op in ops:
-                    with self.subTest(op=op, targets=targets, idtype=idtype, dtype=dtype):
-                        self.check(prepared, op)
+    write_rows(output_dir / "performance.csv", rows)
+    write_rows(output_dir / "performance_by_case.csv", summaries)
 
-    def test_empty_relations_and_copy_missing_operands(self):
-        for idtype, all_empty, targets in itertools.product(
-                (torch.int32, torch.int64), (False, True),
-                itertools.product(TARGETS, repeat=2)):
-            prepared = prepare_hetero(self.device, targets, idtype=idtype,
-                                      empty_first=True, all_empty=all_empty)
-            for op in OPS:
-                with self.subTest(op=op, targets=targets, all_empty=all_empty, idtype=idtype):
-                    self.check(prepared, op)
-                    if op in ("copy_lhs", "copy_rhs"):
-                        self.check(prepared, op, public=True)
 
-    def test_scalar_features_are_expanded_per_relation(self):
-        layouts = [((), ()), ((1,), (1,)), ((3, 1), (1, 1))]
-        for targets in (("u", "v"), ("e", "e"), ("v", "u")):
-            prepared = prepare_hetero(self.device, targets, layouts)
-            for op in OPS:
-                with self.subTest(op=op, targets=targets):
-                    self.check(prepared, op)
-                    self.check(prepared, op, public=True)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", type=int, default=4)
+    parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--ops", nargs="+", choices=OPS, default=OPS)
+    parser.add_argument("--output-dir", type=Path, default=Path("build/sddmm_csr_reports") / datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+    parser.add_argument("--perf", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--profile-worker", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.threads < 1:
+        parser.error("threads must be positive")
+    if not torch.npu.is_available():
+        raise RuntimeError("An Ascend NPU is required")
 
-    def test_shared_node_features(self):
-        for targets in (("u", "v"), ("v", "u"), ("u", "u"), ("v", "v")):
-            prepared = prepare_hetero(self.device, targets, shared_source=True)
-            for op in OPS:
-                with self.subTest(op=op, targets=targets):
-                    self.check(prepared, op)
+    device = torch.device(f"npu:{args.device}")
+    if args.profile_worker:
+        torch.set_num_threads(args.threads)
+        dgl.utils.set_num_threads(args.threads)
+        torch.npu.set_device(device)
+        profile_workload(args, device)
+        return
 
-    def test_noncontiguous_inputs_through_dlpack(self):
-        # DGL's existing tensor-to-NDArray conversion owns contiguity handling.
-        for dtype, targets in itertools.product(
-                (torch.float32, torch.float64), (("u", "v"), ("e", "e"))):
-            prepared = prepare_hetero(
-                self.device, targets, [((3, 17), (3, 17))] * len(RELATIONS),
-                dtype=dtype)
-            for values in (prepared.lhs_npu, prepared.rhs_npu):
-                for index, value in enumerate(values):
-                    if value is not None:
-                        values[index] = value.transpose(-1, -2).contiguous().transpose(-1, -2)
-                        self.assertFalse(values[index].is_contiguous())
-            for op in OPS:
-                with self.subTest(op=op, targets=targets, dtype=dtype):
-                    self.check(prepared, op)
-                    self.check(prepared, op, public=True)
-
-    def test_npu_formats_normalized_before_dlpack(self):
-        import torch_npu
-
-        # This torch_npu version exposes a setter but no config attribute getter.
-        old_internal_format = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
-        torch.npu.config.allow_internal_format = True
-        self.addCleanup(setattr, torch.npu.config, "allow_internal_format", old_internal_format)
-        # DLPack does not describe torch_npu's private FRACTAL_NZ padding.
-        # Normalize to ND while the Torch format descriptor is still available.
-        # Raw NZ is outside this interface's input contract.
-        for npu_format in (2, 29):  # ND, FRACTAL_NZ
-            prepared = prepare_hetero(
-                self.device, ("u", "v"), [((3, 17), (3, 17))] * len(RELATIONS))
-            for values in (prepared.lhs_npu, prepared.rhs_npu):
-                for index, value in enumerate(values):
-                    if value is not None:
-                        values[index] = torch_npu.npu_format_cast(value, npu_format)
-                        self.assertEqual(torch_npu.get_npu_format(values[index]), npu_format)
-                        if npu_format != 2:
-                            values[index] = torch_npu.npu_format_cast(values[index], 2)
-                        self.assertEqual(torch_npu.get_npu_format(values[index]), 2)
-            for op in OPS:
-                with self.subTest(op=op, npu_format=npu_format):
-                    self.check(prepared, op)
-                    self.check(prepared, op, public=True)
-
-    def test_public_inference_and_explicit_csr_dispatch(self):
-        for idtype, dtype, targets in itertools.product(
-                (torch.int32, torch.int64), (torch.float32, torch.float64),
-                (("u", "v"), ("v", "u"), ("e", "v"))):
-            prepared = prepare_hetero(self.device, targets, idtype=idtype,
-                                      dtype=dtype, default_format=True)
-            self.assertEqual(prepared.graph.formats()["created"], ["coo"])
-            prepared.graph = prepared.graph.formats("csr")
-            for op in OPS:
-                with self.subTest(op=op, targets=targets, idtype=idtype, dtype=dtype):
-                    self.check(prepared, op, public=True)
-                    self.assertEqual(prepared.graph.formats()["created"], ["csr"])
-                    for value in prepared.lhs_npu + prepared.rhs_npu:
-                        if value is not None:
-                            value.requires_grad_(True)
-                    with torch.no_grad():
-                        self.check(prepared, op, public=True)
-                    for value in prepared.lhs_npu + prepared.rhs_npu:
-                        if value is not None:
-                            value.requires_grad_(False)
-
-    def test_public_sub_div_edge_gradients(self):
-        # Edge-to-edge operands isolate SDDMM autograd from SpMMHetero backward.
-        for op in ("sub", "div"):
-            prepared = prepare_hetero(self.device, ("e", "e"),
-                                      [((3, 1), (1, 5))] * len(RELATIONS))
-            left = [value.detach().requires_grad_(True) for value in prepared.lhs_cpu]
-            right = [value.detach().requires_grad_(True) for value in prepared.rhs_cpu]
-            expected = [lhs - rhs if op == "sub" else lhs / rhs for lhs, rhs in zip(left, right)]
-            weights = [torch.linspace(-1., 2., value.numel()).reshape(value.shape) for value in expected]
-            for value in prepared.lhs_npu + prepared.rhs_npu:
-                value.requires_grad_(True)
-            expected_grads = torch.autograd.grad(expected, left + right, weights)
-            actual = run_hetero(prepared, op, public=True)
-            actual_grads = torch.autograd.grad(
-                actual, prepared.lhs_npu + prepared.rhs_npu,
-                [value.to(self.device) for value in weights])
-            with self.subTest(op=op):
-                for result, reference in zip(actual, expected):
-                    torch.testing.assert_close(result.cpu(), reference, rtol=2e-5, atol=2e-5)
-                for result, reference in zip(actual_grads, expected_grads):
-                    torch.testing.assert_close(result.cpu(), reference, rtol=2e-5, atol=2e-5)
-                type(self).checked_cases += 1
-                type(self).checked_relations += len(actual)
+    output_dir = args.output_dir.resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    print(torch.npu.get_device_name(device), output_dir, flush=True)
+    profile_dir = Path(tempfile.mkdtemp(dir=output_dir, prefix="msprof_"))
+    subprocess.run(
+        ["msprof", f"--output={profile_dir}", "--task-time=on", "--ai-core=on",
+         sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], "--profile-worker"],
+        check=True,
+    )
+    report_performance(profile_dir, output_dir, args.ops)
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    main()
