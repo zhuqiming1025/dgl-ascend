@@ -16,10 +16,7 @@
 #include "../../runtime/workspace.h"
 #include "sddmm_csr.h"
 
-#define SDDMMCSR_DECLARE_ENTRY(Name) \
-  extern "C" uint32_t aclrtlaunch_##Name( \
-      uint32_t, aclrtStream, void*, void*, void*, void*, void*, void*, \
-      void*, void*, void*);
+#define SDDMMCSR_DECLARE_ENTRY(Name) extern "C" uint32_t aclrtlaunch_##Name(uint32_t, aclrtStream, void*, void*, void*, void*, void*, void*, void*, void*, void*);
 #define SDDMMCSR_DECLARE_F32(Key, Lhs, Rhs, Bcast, Map) \
   SDDMMCSR_DECLARE_ENTRY(sddmm_csr_f32_i32_##Key) \
   SDDMMCSR_DECLARE_ENTRY(sddmm_csr_f32_i64_##Key)
@@ -73,11 +70,11 @@ uint64_t CalcRequiredBytes(const SDDMMCsrTilingData& tiling, uint64_t features, 
   const uint32_t source_count = (tiling.lhsTarget == 0) + (tiling.rhsTarget == 0);
   const bool has_source = source_count != 0;
   const bool is_dot = static_cast<SDDMMCsrOp>(tiling.operation) == SDDMMCsrOp::Dot;
-  const uint64_t source_rows = std::min<uint64_t>(TileSourceRowMaxCapacity, edges);
+  const uint64_t source_rows = std::min<uint64_t>(CSRUbSourceRowNumMax, edges);
   const uint64_t max_input = std::max(tiling.lhsFeatureSize, tiling.rhsFeatureSize);
-  const uint64_t elements_per_block = BlockBytes / element_bytes;
+  const uint64_t elements_per_block = CSRBlockBytes / element_bytes;
   const uint32_t reduce_size = tiling.reduceSize;
-  const uint64_t buffer_num = BufferNum;
+  const uint64_t buffer_num = CSRBufferNum;
   const uint64_t buffered_rows = has_source ? buffer_num * (source_count * source_rows + edges) : 2 * buffer_num * edges;
   uint64_t bytes = 8U * 1024U + index_bytes + buffered_rows * Align32(features * element_bytes);
   if (tiling.useBcast) {
@@ -88,7 +85,8 @@ uint64_t CalcRequiredBytes(const SDDMMCsrTilingData& tiling, uint64_t features, 
     const uint64_t groups = tiling.outFeatureSize / reduce_size;
     bytes += buffer_num * edges * Align32(groups * element_bytes);
     // WholeReduceSum 超过一个 repeat 时，暂存每批的部分和。
-    if (reduce_size > DotReduceRepeatFloats && reduce_size % elements_per_block == 0 &&
+    const bool group_starts_aligned = groups == 1 || tiling.dotGroupStride % elements_per_block == 0;
+    if (reduce_size > CSRDotReduceRepeatFloats && group_starts_aligned &&
         features / elements_per_block <= 255) {
       bytes += edges * Align32(features / elements_per_block * element_bytes);
     }
@@ -112,11 +110,12 @@ SDDMMCsrTilingData MakeTiling(SDDMMCsrOp operation, const BcastOff& bcast, const
   tiling.useBcast = bcast.use_bcast;
   tiling.operation = static_cast<uint32_t>(operation);
   tiling.reduceSize = reduce_size;
+  tiling.dotGroupStride = reduce_size;
 
-  // 
   if (operation == SDDMMCsrOp::CopyLhs || operation == SDDMMCsrOp::CopyRhs) {
     tiling.lhsFeatureSize = tiling.rhsFeatureSize = tiling.outFeatureSize;
   } else if (operation == SDDMMCsrOp::Dot) {
+    // Dot 计算规约前的输出特征长度。
     tiling.outFeatureSize = bcast.out_len * bcast.reduce_size;
   }
 
@@ -135,24 +134,35 @@ SDDMMCsrTilingData MakeTiling(SDDMMCsrOp operation, const BcastOff& bcast, const
   const uint32_t index_count = has_destination + tiling.hasEdgeMap;
   const uint64_t edges_per_core = (tiling.numEdges + tiling.blockNum - 1) / tiling.blockNum;
   // indices / edge_map 缓存一次最多覆盖的边数。
-  tiling.indexCacheEdges = index_count == 0 ? 0 : std::max<uint64_t>(1, std::min<uint64_t>(edges_per_core, IndexCacheBytes / (index_count * id_bytes)));
-  const uint64_t index_bytes = index_count * Align32(tiling.indexCacheEdges * id_bytes) + (has_source ? IndptrElementNumPerCopy * id_bytes : 0);
-  const uint64_t row_stride = Align32(uint64_t{tiling.outFeatureSize} * element_bytes) / element_bytes;
-  CHECK_LE(CalcRequiredBytes(tiling, row_stride, 1, element_bytes, index_bytes), ub_bytes)
-      << "Ascend SDDMMCsr cannot fit one complete feature row in UB"
-      << " (feature length " << tiling.outFeatureSize << ").";
-  tiling.featureRowStride = row_stride;
+  tiling.ubEdgeIndexNum = index_count == 0 ? 0 : std::max<uint64_t>(1, std::min<uint64_t>(edges_per_core, CSREdgeIndexMaxBytes / (index_count * id_bytes)));
+  const uint64_t index_bytes = index_count * Align32(tiling.ubEdgeIndexNum * id_bytes) + (has_source ? CSRUbIndptrElementNum * id_bytes : 0);
+  uint64_t row_stride = Align32(uint64_t{tiling.outFeatureSize} * element_bytes) / element_bytes;
+  if (operation == SDDMMCsrOp::Dot && bcast.out_len > 1 && reduce_size % (CSRBlockBytes / element_bytes) != 0) {
+    const uint64_t group_stride = Align32(uint64_t{reduce_size} * element_bytes) / element_bytes;
+    const uint64_t padded_stride = bcast.out_len * group_stride;
+    // 组间补齐后仍须满足向量 repeat 的行步长和 UB 容量限制。
+    if (padded_stride * element_bytes / CSRBlockBytes <= 255) {
+      tiling.dotGroupStride = group_stride;
+      if (CalcRequiredBytes(tiling, padded_stride, 1, element_bytes, index_bytes) <= ub_bytes) {
+        row_stride = padded_stride;
+      } else {
+        tiling.dotGroupStride = reduce_size;
+      }
+    }
+  }
+  CHECK_LE(CalcRequiredBytes(tiling, row_stride, 1, element_bytes, index_bytes), ub_bytes) << "Ascend SDDMMCsr cannot fit one complete feature row in UB" << " (feature length " << tiling.outFeatureSize << ").";
+  tiling.featureStride = row_stride;
   // 完整特征行的宽度固定，只搜索一个 tile 可处理的边数。
   uint64_t low = 1;
-  uint64_t high = std::min<uint64_t>(SDDMMCsrMaxTileEdges, edges_per_core);
-  if (index_count != 0) high = std::min<uint64_t>(high, tiling.indexCacheEdges);
+  uint64_t high = std::min<uint64_t>(CSRTileEdgeNumMax, edges_per_core);
+  if (index_count != 0) high = std::min<uint64_t>(high, tiling.ubEdgeIndexNum);
   while (low < high) {
     const uint64_t mid = (low + high + 1) / 2;
     if (CalcRequiredBytes(tiling, row_stride, mid, element_bytes, index_bytes) <= ub_bytes) low = mid;
     else high = mid - 1;
   }
-  tiling.tileEdges = low;
-  tiling.sourceRowsPerTile = std::min(TileSourceRowMaxCapacity, tiling.tileEdges);
+  tiling.tileEdgeNum = low;
+  tiling.tileSourceRowNum = std::min(CSRUbSourceRowNumMax, tiling.tileEdgeNum);
 
   return tiling;
 }
@@ -212,16 +222,18 @@ void SDDMMCsrAscend(const std::string& op, const BcastOff& bcast, const CSRMatri
   void* right = static_cast<uint8_t*>(rhs->data) + rhs->byte_offset;
   void* result = static_cast<uint8_t*>(out->data) + out->byte_offset;
   std::optional<runtime::Workspace<float>> lhs32, out32, rhs32;
-  if (out->dtype.bits == 64) {
+  // FP16 和 FP64 复用 FP32 kernel，写回时转为原始特征类型。
+  const auto feature_type = out->dtype.bits == 16 ? ACL_FLOAT16 : out->dtype.bits == 64 ? ACL_DOUBLE : ACL_FLOAT;
+  if (feature_type != ACL_FLOAT) {
     lhs32.emplace(device, ctx, lhs.NumElements());
     out32.emplace(device, ctx, out.NumElements());
-    CastFeatures(left, ACL_DOUBLE, lhs32->get(), ACL_FLOAT, lhs.NumElements(), ctx, stream);
+    CastFeatures(left, feature_type, lhs32->get(), ACL_FLOAT, lhs.NumElements(), ctx, stream);
     left = lhs32->get();
     if (operation == SDDMMCsrOp::CopyLhs || operation == SDDMMCsrOp::CopyRhs) {
       right = left;
     } else {
       rhs32.emplace(device, ctx, rhs.NumElements());
-      CastFeatures(right, ACL_DOUBLE, rhs32->get(), ACL_FLOAT, rhs.NumElements(), ctx, stream);
+      CastFeatures(right, feature_type, rhs32->get(), ACL_FLOAT, rhs.NumElements(), ctx, stream);
       right = rhs32->get();
     }
   }
@@ -231,24 +243,9 @@ void SDDMMCsrAscend(const std::string& op, const BcastOff& bcast, const CSRMatri
   if (out32) {
     lhs32.reset();
     rhs32.reset();
-    CastFeatures(out32->get(), ACL_FLOAT, result, ACL_DOUBLE, out.NumElements(), ctx, stream);
+    CastFeatures(out32->get(), ACL_FLOAT, result, feature_type, out.NumElements(), ctx, stream);
   }
 }
-
-#define SDDMMCSR_DEFINE_HOST(Name, Op) \
-  void SDDMMCsr##Name##Ascend( \
-      const BcastOff& bcast, const CSRMatrix& csr, NDArray lhs, NDArray rhs, \
-      NDArray out, int lhs_target, int rhs_target) { \
-    SDDMMCsrAscend(Op, bcast, csr, lhs, rhs, out, lhs_target, rhs_target); \
-  }
-SDDMMCSR_DEFINE_HOST(Add, "add")
-SDDMMCSR_DEFINE_HOST(Sub, "sub")
-SDDMMCSR_DEFINE_HOST(Mul, "mul")
-SDDMMCSR_DEFINE_HOST(Div, "div")
-SDDMMCSR_DEFINE_HOST(CopyLhs, "copy_lhs")
-SDDMMCSR_DEFINE_HOST(CopyRhs, "copy_rhs")
-SDDMMCSR_DEFINE_HOST(Dot, "dot")
-#undef SDDMMCSR_DEFINE_HOST
 
 }  // namespace aten
 }  // namespace dgl
